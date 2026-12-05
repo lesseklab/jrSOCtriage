@@ -766,6 +766,49 @@ def _next_counter(existing_aliases, prefix):
 # Substitution engine
 # ---------------------------------------------------------------------------
 
+# Leading-boundary escape allowance (v1.1.7).
+#
+# The prompt embeds the alert as json.dumps() output, where a tab is the two
+# characters backslash + 't', a newline is backslash + 'n', and non-ASCII
+# characters become backslash + 'u' + 4 hex digits. A plain \b before a key
+# cannot see a boundary there: in "\tDC01" the 't' and the 'D' are both word
+# characters. Windows event messages put a tab before nearly every value
+# (account names, workstation names, source network addresses), so hostnames,
+# users and IPs inside the "message" field were passing through to cloud
+# endpoints unanonymized while the same values in the structured eventdata
+# fields were replaced.
+#
+# This fragment is OR'd with each leading boundary below. It only ADDS match
+# positions (directly after a JSON escape sequence); every position the old
+# \b accepted is still accepted, and the trailing \b guard is unchanged, so
+# the IP-prefix corruption guard ("52.107.246.2" vs "52.107.246.213") holds.
+# Over-matching here can only anonymize more, never less.
+_ESC_LEAD = r"(?<=\\[tnrfb])|(?<=\\u[0-9a-fA-F]{4})"
+
+# IP discovery patterns, compiled once at import (immutable, free-thread
+# safe). Previously compiled inline per anonymize_prompt() call; moved here
+# so the escape-boundary behavior can be tested directly.
+#
+# IPv4: strict dotted-quad, bounded octets.
+_IPV4_PATTERN = re.compile(
+    r'(?:\b|' + _ESC_LEAD + r')'
+    r'(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}'
+    r'(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+)
+# IPv6: permissive capture for compressed and full forms. Validated by
+# ipaddress.ip_address in anonymize_prompt, so false positives are harmless.
+# Pattern strategy: match runs of hex-colon, with an optional embedded "::"
+# compression. Requires at least two colons to avoid matching single
+# hex-colon-hex runs that aren't IPs.
+_IPV6_LEAD = r'(?:(?<![\w:])|' + _ESC_LEAD + r')'   # not inside a hex/colon run
+_IPV6_PATTERN = re.compile(
+    _IPV6_LEAD +
+    r'[0-9a-fA-F:]*::[0-9a-fA-F:]+'                 # compressed form with "::"
+    r'|' +
+    _IPV6_LEAD +
+    r'(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}'     # full 8-group form
+)
+
 def _substitute(text, lookup, case_sensitive=False):
     """
     Replace all occurrences of keys in lookup with their values, in a SINGLE
@@ -799,6 +842,11 @@ def _substitute(text, lookup, case_sensitive=False):
       behavior for domains inside FQDNs ("lesseklab.net" still matches inside
       "ad.home.lesseklab.net" because '.' is a non-word char) and port-suffixed
       IPs ("192.168.10.50:47578", ':' is non-word).
+
+    * Leading boundary also accepts a position directly after a JSON escape
+      sequence (\\t, \\n, \\r, \\f, \\b, \\uXXXX), because the alert JSON in the
+      prompt is escaped text and "\\tDC01" has no \\b before "DC01". See
+      _ESC_LEAD. Trailing boundary is unchanged.
 
     * Single-pass is STRICTLY SAFER against re-substituting an inserted alias
       than the old sequential loop: re.sub consumes each match and advances
@@ -839,8 +887,11 @@ def _substitute(text, lookup, case_sensitive=False):
         keymap = {k: lookup[k] for k in keys}
         folded = {k.lower(): lookup[k] for k in keys}
 
+    # Leading boundary: \b, or directly after a JSON escape sequence
+    # (see _ESC_LEAD). Trailing boundary: \b, unchanged.
     combined = re.compile(
-        r"\b(" + "|".join(re.escape(k) for k in keys) + r")\b",
+        r"(?:\b|" + _ESC_LEAD + r")("
+        + "|".join(re.escape(k) for k in keys) + r")\b",
         flags,
     )
 
@@ -961,29 +1012,13 @@ def anonymize_prompt(prompt, config, endpoint_cfg):
     if ep_anon.get("ips", False):
         import ipaddress
 
-        # IPv4: strict dotted-quad, bounded octets
-        ipv4_pattern = re.compile(
-            r'\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}'
-            r'(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
-        )
-        # IPv6: permissive capture for compressed and full forms. Validated
-        # by ipaddress.ip_address below, so false positives are harmless.
-        # Pattern strategy: match runs of hex-colon, with an optional
-        # embedded "::" compression. Requires at least two colons to
-        # avoid matching single hex-colon-hex runs that aren't IPs.
-        ipv6_pattern = re.compile(
-            r'(?<![\w:])'                           # not preceded by hex or colon
-            r'[0-9a-fA-F:]*::[0-9a-fA-F:]+'         # compressed form with "::"
-            r'|'
-            r'(?<![\w:])'
-            r'(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}'  # full 8-group form
-        )
-
-        found_ips = set(ipv4_pattern.findall(text))
+        # Patterns are module-level (_IPV4_PATTERN / _IPV6_PATTERN), compiled
+        # once; both accept a match directly after a JSON escape (_ESC_LEAD).
+        found_ips = set(_IPV4_PATTERN.findall(text))
 
         # Validate v6 candidates with ipaddress. Anything that doesn't parse
         # as a valid IPv6 address is discarded.
-        for candidate in ipv6_pattern.findall(text):
+        for candidate in _IPV6_PATTERN.findall(text):
             # Strip zone id suffix (%eth0) if present
             bare = candidate.split("%")[0].strip()
             if not bare:
