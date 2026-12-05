@@ -4,6 +4,43 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.1.7] — 2026-12-05
+
+### Security
+
+- **Anonymization missed values that follow an escape sequence in the alert
+  JSON.** The prompt includes the alert as JSON text, where a tab is written
+  as the two characters `\t`. The substitution and IP-discovery patterns
+  required a word boundary before each value, and `\tDC01` has none: `t` and
+  `D` are both word characters. Windows event messages put a tab before
+  nearly every value, so account names, workstation names, domain names and
+  source network addresses inside the `message` field were sent to cloud
+  endpoints unanonymized. The same values in the structured event fields were
+  replaced correctly, which is why the leak was easy to miss.
+
+  **This affected every previous version** for any cloud endpoint with
+  anonymization enabled. Local endpoints never anonymize and are not affected.
+  If you send alerts to a cloud endpoint, assume that values in Windows event
+  messages reached that provider.
+
+  Values are now also recognized directly after `\t`, `\n`, `\r`, `\f`, `\b`
+  and `\uXXXX`. This only adds match positions: everything matched before is
+  still matched, and the trailing boundary is unchanged, so the IP-prefix guard
+  (`52.107.246.2` versus `52.107.246.213`) still holds.
+
+  A visible side effect was the model reporting a mismatch between an event's
+  message and its decoded fields, for example `DC01$` versus `dc01$`. The
+  model was seeing the real name in one place and an alias in the other.
+
+### Changed
+
+- The IPv4 and IPv6 discovery patterns are compiled once at import rather
+  than on every anonymized prompt.
+
+No configuration change is required.
+
+---
+
 ## [1.1.6] — 2026-12-04
 
 ### Fixed
