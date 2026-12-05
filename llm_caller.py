@@ -70,46 +70,36 @@ _RETRY_ELIGIBLE_TYPES = {"anthropic", "openai", "gemini"}
 # thinking-capable models served by local engines (gemma4, future qwen
 # with thinking) consume output-token budget on internal reasoning, and
 # an explicit cap causes empty responses when reasoning exhausts the
-# allocation. Cloud APIs (gemini, openai, anthropic) handle reasoning
-# tokens via separate billing-tracked paths and only count visible output
-# against max_tokens, so an explicit cap is safe and useful there.
-#
-# Centralizing the cloud-side limit here prevents the per-endpoint drift
-# that previously existed (gemini was at 8192 while anthropic was at 1024,
-# etc.). 4096 accommodates modern reasoning-capable cloud models with
-# generous headroom — production verdict format is ~500 chars (~150
-# tokens), leaving ~3900 tokens for any visible reasoning output the
-# model wants to produce.
-#
-# Temperature 0.2 matches the deterministic profile that has been running
-# in production for cloud endpoints, applied uniformly across all engines
-# (local and cloud) for cross-engine consistency.
+# allocation. Cloud endpoints use a 4096-token cap. For OpenAI models that
+# use max_completion_tokens, reasoning and visible output share that cap.
+# Apply the configured temperature only to OpenAI models that use the
+# legacy request body.
 _LLM_TEMPERATURE = 0.2
 _LLM_MAX_TOKENS  = 4096
 
 
 def _build_openai_body(model, prompt):
-    """Build the OpenAI chat-completions request body, accounting for the
-    GPT-5 family's API changes:
-      - GPT-5 models REQUIRE 'max_completion_tokens' and reject 'max_tokens'
-        (HTTP 400 unsupported_parameter).
-      - GPT-5 reasoning models reject a non-default 'temperature' (only the
-        default of 1 is accepted), so we omit temperature for them rather
-        than send 0.2 and get a 400.
+    """Build the OpenAI chat-completions request body.
+
+    For GPT-5, GPT-6, and the matched o-series models, send
+    'max_completion_tokens' and omit 'temperature' to avoid errors on
+    models that reject 'max_tokens' or a non-default temperature.
+    Reasoning tokens count against max_completion_tokens.
+
     Older chat models (gpt-4o-mini, gpt-4.1-mini, etc.) keep the legacy
     'max_tokens' + explicit temperature.
-    Detection is a name-prefix check ('gpt-5'); extend the tuple if OpenAI
-    ships more families with the new contract.
+
+    Detection uses a name-prefix check. Extend the tuple if OpenAI ships
+    more families with the new contract.
     """
     m = (model or "").lower()
-    is_gpt5 = m.startswith("gpt-5") or m.startswith("o1") or m.startswith("o3")
+    uses_completion_tokens = m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
     }
-    if is_gpt5:
+    if uses_completion_tokens:
         body["max_completion_tokens"] = _LLM_MAX_TOKENS
-        # omit temperature: GPT-5/o-series reject non-default values
     else:
         body["max_tokens"] = _LLM_MAX_TOKENS
         body["temperature"] = _LLM_TEMPERATURE

@@ -4,6 +4,30 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.1.6] — 2026-12-04
+
+### Fixed
+
+- **Newer OpenAI models were sent the legacy request parameters.** The OpenAI
+  endpoint chooses the request shape by model name. Only `gpt-5`, `o1`, and
+  `o3` were recognized as using `max_completion_tokens`. Every other model,
+  including the `gpt-6` family (Luna, Sol, Astra) and `o4`, was sent
+  `max_tokens` and an explicit `temperature`. OpenAI's reasoning models reject
+  those parameters, so a cloud endpoint configured with one of these models
+  failed on every call. When it was the only remaining endpoint, alerts were
+  recorded as `VERDICT: FAILED`.
+
+  The `gpt-6` and `o4` prefixes are now recognized. Older chat models such as
+  `gpt-4o-mini` and `gpt-4.1-mini` keep the legacy parameters, unchanged.
+
+  On models that use `max_completion_tokens`, reasoning tokens count against
+  the same 4096-token cap as the visible verdict. The comment that said
+  otherwise has been corrected.
+
+  No configuration change is required.
+
+---
+
 ## [1.1.5] — 2026-07-20
 
 ### Fixed
