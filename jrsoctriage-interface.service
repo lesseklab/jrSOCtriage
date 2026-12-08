@@ -9,11 +9,13 @@ Wants=network-online.target
 #   WorkingDirectory: absolute path to your jrSOCtriage install directory
 #   ExecStart:        absolute path to your venv's python3 + interface.py
 #
-# Default values below assume install at /mnt/appdata/jrsoctriage. Change
-# both lines to match your actual install location.
+# Default values below assume install at /opt/jrsoctriage. Change
+# both lines to match your actual install location. (setup.sh does this
+# for you.)
 #
 # The interface binds to 127.0.0.1:9090 only. Use an SSH tunnel or a
-# reverse proxy with TLS if you need remote access.
+# reverse proxy with TLS if you need remote access. If port 9090 is
+# already taken on this host, append --port <number> to ExecStart.
 #
 # First-run note: when no auth file exists, interface.py drops into an
 # interactive terminal flow to create the first admin user (prompts for
@@ -26,8 +28,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/mnt/appdata/jrsoctriage
-ExecStart=/mnt/appdata/jrsoctriage/venv/bin/python3 /mnt/appdata/jrsoctriage/interface.py
+WorkingDirectory=/opt/jrsoctriage
+ExecStart=/opt/jrsoctriage/venv/bin/python3 /opt/jrsoctriage/interface.py
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15

@@ -40,22 +40,22 @@ jrSOCtriage ships as a directory of Python files plus configuration schemas and 
 
 ### Steps
 
-1. Choose an install location on the jrSOCtriage host. The recommended location is `/mnt/appdata/jrsoctriage`, but any path works. The provided systemd unit files default to `/mnt/appdata/jrsoctriage`; if you choose a different path, `setup.sh` will update them automatically.
+1. Choose an install location on the jrSOCtriage host. The recommended location is `/opt/jrsoctriage`, which is where the file paths in `config.json.sample` and the provided systemd unit files point. Any path works: if you choose a different one, `setup.sh` updates the unit files automatically, and you change the file paths on the **Paths** card of the Config tab to match.
 
 2. Clone or download the jrSOCtriage source into that directory:
 
    ```bash
-   sudo mkdir -p /mnt/appdata/jrsoctriage
-   sudo chown $USER:$USER /mnt/appdata/jrsoctriage
-   cd /mnt/appdata/jrsoctriage
+   sudo mkdir -p /opt/jrsoctriage
+   sudo chown $USER:$USER /opt/jrsoctriage
+   cd /opt/jrsoctriage
    git clone <repository-url> .
    ```
 
    If you received the source as a tarball, extract it instead:
 
    ```bash
-   tar -xzf jrsoctriage-1.0.tar.gz -C /mnt/appdata/jrsoctriage --strip-components=1
-   cd /mnt/appdata/jrsoctriage
+   tar -xzf jrsoctriage-1.0.tar.gz -C /opt/jrsoctriage --strip-components=1
+   cd /opt/jrsoctriage
    ```
 
 3. Verify the directory contains `setup.sh`, `interface.py`, `main.py`, `requirements.txt`, `interface_requirements.txt`, and the two `.service` files:
@@ -280,9 +280,11 @@ The destination is a separate Graylog input from the API endpoint configured in 
    - In the **GELF Host** field, type the IP address or hostname of the Graylog server.
    - In the **GELF Port** field, type the port number (`12201` unless changed).
 
-4. Click **Save Config**.
+4. Optional: if more than one jrSOCtriage install ships to the same Graylog (several security domains, or several client organizations), go to the **Processing, LLM & Etc.** sub-tab of the Config tab and fill in the **Deployment** card (`jrsoc_org` and `jrsoc_security_domain`). Every record the install ships carries these two values, so each install's alerts can be searched and streamed separately. With a single install you can leave them blank; records then ship with `N/A`.
 
-5. After the pipeline starts in Section 12, verify shipping by going to Graylog's **Search** view and searching for `application:jrsoctriage`. Alerts should appear there as the pipeline processes them.
+5. Click **Save Config**.
+
+6. After the pipeline starts in Section 12, verify shipping by going to Graylog's **Search** view and searching for `_exists_:jrsoc_org`. Every record jrSOCtriage ships carries that field (as `N/A` if the Deployment card is blank), so alerts should appear there as the pipeline processes them.
 
 ---
 
@@ -407,7 +409,7 @@ Before promoting to systemd, you should verify the pipeline runs correctly with 
 2. In the second session, change to the install directory and start the pipeline:
 
    ```bash
-   cd /mnt/appdata/jrsoctriage
+   cd /opt/jrsoctriage
    sudo python3 main.py
    ```
 
@@ -426,7 +428,7 @@ Before promoting to systemd, you should verify the pipeline runs correctly with 
 5. Trigger a test alert to verify NOTIFY → email path. The simplest test: SSH into a host with a Wazuh agent and run a deliberately-failing login or another action that triggers a known rule. Within a minute, you should see:
    - The alert appear in the Journal tab
    - A NOTIFY email arrive at your configured address (if the LLM verdict was NOTIFY)
-   - The alert appear in Graylog under `application:jrsoctriage`
+   - The alert appear in Graylog under `_exists_:jrsoc_org`
 
 6. If everything works, stop the manual pipeline run with `Ctrl+C`. You are ready for systemd.
 

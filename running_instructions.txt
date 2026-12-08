@@ -2009,7 +2009,7 @@ for configuration and observation, the pipeline for actual triage work.
 BEFORE INSTALLING
 ------------------
 Both unit files have hardcoded paths assuming an install at
-/mnt/appdata/jrsoctriage. If your install is elsewhere, edit BOTH files
+/opt/jrsoctriage. If your install is elsewhere, edit BOTH files
 to update WorkingDirectory.  These hardcoded paths are replaced by setup.sh
 with the current install directory.
 
@@ -2344,7 +2344,7 @@ INTERFACE DEPENDENCIES (interface.py)
   OPTION B — Manual venv (if you prefer to do it by hand)
     The venv is created by your normal user in the jrsoctriage directory.
     The interface then runs with sudo using the venv's python directly,
-    so root can read /mnt/appdata and restart the service while still
+    so root can read the install directory and restart the service while still
     using the venv's package set.
 
       cd /path/to/jrsoctriage

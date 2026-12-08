@@ -5,7 +5,7 @@ Wants=network-online.target
 
 # ----------------------------------------------------------------------------
 # IMPORTANT: Edit WorkingDirectory below if your install is not at
-# /mnt/appdata/jrsoctriage.
+# /opt/jrsoctriage. (setup.sh does this for you.)
 #
 # The pipeline (main.py) uses system Python and needs two third-party
 # packages installed system-wide: `requests` and `dnspython`. setup.sh
@@ -22,7 +22,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/mnt/appdata/jrsoctriage
+WorkingDirectory=/opt/jrsoctriage
 ExecStart=/usr/bin/python3 main.py
 Restart=on-failure
 RestartSec=30

@@ -265,7 +265,7 @@ fi
 echo "[OK] state files checked"
 
 # --- Fix systemd service paths -----------------------------------------------
-# Both unit files ship with /mnt/appdata/jrsoctriage as the default install
+# Both unit files ship with /opt/jrsoctriage as the default install
 # path. If the operator is running setup.sh from a different location, the
 # unit files would be wrong on copy. Patch them in place so they reflect the
 # actual install location.

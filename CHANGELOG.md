@@ -4,6 +4,45 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.1.8] — 2026-12-08
+
+Documentation and packaging defaults only. No code changes.
+
+### Changed
+
+- **Default install location is now `/opt/jrsoctriage`.** The file paths in
+  `config.json.sample` (hosts, rules, roles, database, log, position file)
+  have always pointed at `/opt/jrsoctriage`, but Getting Started and the two
+  systemd unit files recommended `/mnt/appdata/jrsoctriage`. An install that
+  followed the guide got unit files that `setup.sh` corrected, but a config
+  whose file paths pointed somewhere else. The guide, the unit-file defaults,
+  the `setup.sh` comment and the running instructions now all use
+  `/opt/jrsoctriage`. Installing anywhere else still works: `setup.sh`
+  rewrites the unit files, and the file paths are on the **Paths** card of
+  the Config tab.
+
+- **Recommended local model is now Qwen4-35B-A3B on llama.cpp.** README,
+  running instructions and Getting Started describe the UD-Q3_K_XL quant on
+  24GB cards and UD-IQ2_XS on fast 16GB cards (RTX 5080 tested), with a
+  45-second endpoint timeout, the exact `llama-server` launch commands, and
+  25 hours of round-robin results from both cards. gemma4:26b remains a
+  validated alternative. GPT-6 Luna is added as a validated cloud model.
+  GPU prices were removed from the documentation; cost is now worked out
+  from the operator's own call volume.
+
+### Fixed
+
+- **Getting Started told operators to verify Graylog shipping with
+  `application:jrsoctriage`.** jrSOCtriage ships no `application` field, so
+  that search always returns nothing, even when shipping works. The guide
+  now uses `_exists_:jrsoc_org`, which every shipped record carries (as `N/A`
+  when the Deployment card is blank). Getting Started also gains an optional
+  step for the Deployment card, for installs that share one Graylog.
+
+Existing installs need no change.
+
+---
+
 ## [1.1.7] — 2026-12-05
 
 ### Security
