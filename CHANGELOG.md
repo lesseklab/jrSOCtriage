@@ -4,6 +4,67 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.1.9] — 2026-12-08
+
+### Fixed
+
+- **`git pull` failed on every install after the first update.** `setup.sh`
+  rewrote the paths inside the tracked `jrsoctriage.service` and
+  `jrsoctriage-interface.service` files, and Getting Started told operators
+  to `chmod +x setup.sh`, which Git also counts as a change because the file
+  was stored non-executable. As soon as a release touched any of those three
+  files, `git pull` stopped with "Your local changes ... would be
+  overwritten". `setup.sh` now writes path-corrected copies of the unit files
+  to `systemd/` and never edits tracked files, and `setup.sh` is stored as
+  executable. A `.gitignore` covers `systemd/`, the venv and every
+  per-install working file, including the ones that hold credentials.
+
+- **`setup.sh` failed its import check on hosts without the interface's
+  packages in system Python.** The check resolved every module's imports with
+  system Python, including `interface.py`, whose Flask, bcrypt, pyotp and
+  qrcode live only in the venv. On a minimal host this reported "MISSING
+  interface.py needs bcrypt" and stopped setup. `interface.py` is now checked
+  with the venv's Python, the one its service runs.
+
+### Changed
+
+- **`setup.sh` creates the first web-interface admin user.** On a fresh
+  install run from a terminal, it runs the username, password and TOTP
+  prompts itself, then prints the remaining steps last so they stay on
+  screen: install and enable the units from `systemd/`, start the interface,
+  configure, and start the pipeline from the Restart tab. Previously the
+  operator had to start the interface by hand for first-run setup, and its
+  QR code pushed the systemd instructions off the screen. Without a terminal,
+  `setup.sh` prints the command to run instead.
+
+- **New `interface.py --init-auth`.** Creates the first admin user and exits
+  without starting the web server; does nothing if a user already exists.
+
+- **On updates, `setup.sh` reports unit-file differences instead of
+  overwriting.** It compares `systemd/` with the installed copies in
+  `/etc/systemd/system`, prints a `diff` command for any that differ, and
+  ends with the restart command. Local edits such as `--port` belong in the
+  installed copies, which it never touches.
+
+- Getting Started Sections 3, 12 and 13, the running instructions' systemd
+  section and the interface guide describe the new flow.
+
+### Upgrading from 1.1.8 or earlier
+
+Older `setup.sh` runs left edited unit files behind, so the first pull of
+this version stops with the "local changes" error. Discard them once:
+
+```
+git checkout -- jrsoctriage.service jrsoctriage-interface.service setup.sh
+git pull
+sudo bash setup.sh
+```
+
+Your installed services keep running throughout; nothing in
+`/etc/systemd/system` changes.
+
+---
+
 ## [1.1.8] — 2026-12-08
 
 Documentation and packaging defaults only. No code changes.

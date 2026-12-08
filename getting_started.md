@@ -74,47 +74,46 @@ jrSOCtriage ships as a directory of Python files plus configuration schemas and 
 
 The pipeline (`main.py`) needs two third-party Python packages: `requests` (HTTP client) and `dnspython` (thread-safe reverse DNS lookups). Both get installed system-wide so the systemd service can find them when running as root. The web interface (`interface.py`) needs Flask, bcrypt, pyotp, and qrcode — these get installed into a Python virtual environment so they do not pollute your system Python. `setup.sh` handles all of this in one run.
 
-`setup.sh` also patches the systemd unit files to match your install directory and locks down permissions on any existing config files.
+`setup.sh` also writes systemd unit files for your install directory into a `systemd/` folder, locks down permissions on your config files, and — on a fresh install — walks you through creating the first web-interface admin user. It finishes by printing the exact next steps, so they are the last thing on your screen.
 
 ### Steps
 
-1. From the install directory, make `setup.sh` executable:
-
-   ```bash
-   sudo chmod +x setup.sh
-   ```
-
-2. Run setup:
+1. From the install directory, run setup:
 
    ```bash
    sudo ./setup.sh
    ```
 
-   The script will print progress as it works. If anything fails, the error message tells you what is wrong. Re-running `setup.sh` is safe — it skips work that is already done.
+   `setup.sh` is executable in the repository. If your copy came from an archive that dropped the executable bit, run `sudo bash setup.sh` instead. The script prints progress as it works; if anything fails, the error message tells you what is wrong. Re-running it is safe — it skips work that is already done.
 
-3. When `setup.sh` finishes, run the interface manually for first-run user creation. **This step is required because the first admin user is created interactively. The systemd service cannot perform this step.** The interface uses a terminal-based flow to create the first admin user (username, password, TOTP authenticator pairing). Systemd has no terminal, so you cannot do this through the systemd service. Run it directly first:
-
-   ```bash
-   sudo ./venv/bin/python3 interface.py
-   ```
-
-4. The interface will prompt you in the terminal:
+2. Near the end, `setup.sh` creates the first admin user for the web interface. It prompts you in the terminal:
    - For a username (case-sensitive — pick one and remember its capitalization)
    - For a password (minimum 8 characters, must include both uppercase and lowercase letters)
    - To scan a TOTP QR code printed in the terminal with an authenticator app (Google Authenticator, Authy, 1Password, Bitwarden, etc.)
    - To verify the TOTP by entering a current code
 
-5. Once the user is created, the interface starts serving on `127.0.0.1:9090`. **Do not stop it yet** — leave the interface running for the next sections. You will configure jrSOCtriage through the web UI.
+   If `setup.sh` is not run from an interactive terminal, it skips this and tells you to run `sudo ./venv/bin/python3 interface.py --init-auth` instead, which does the same thing.
 
-6. From a workstation with browser access to the host, open an SSH tunnel:
+3. Install and enable the two services, then start the web interface. These are the commands `setup.sh` prints at the end:
+
+   ```bash
+   sudo cp systemd/jrsoctriage.service systemd/jrsoctriage-interface.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable jrsoctriage-interface jrsoctriage
+   sudo systemctl start jrsoctriage-interface
+   ```
+
+   Copy the files from `systemd/`, not the `.service` files in the install directory itself — those are templates, and only the copies in `systemd/` carry your install path. Do not start the pipeline (`jrsoctriage`) yet; you will start it from the interface once it is configured (Section 12).
+
+4. Open the interface. On the jrSOCtriage host itself, browse to `http://127.0.0.1:9090`. From another machine, open an SSH tunnel first, then browse to the same address:
 
    ```bash
    ssh -L 9090:127.0.0.1:9090 youruser@your-jrsoctriage-host
    ```
 
-   Then open `http://127.0.0.1:9090` in your browser. The interface binds to localhost only (it is not network-accessible directly), so the tunnel is required from any other machine.
+   The interface binds to localhost only (it is not network-accessible directly), so the tunnel is required from any other machine. If port 9090 is already in use on the host, add `--port <number>` to the end of the `ExecStart` line in `/etc/systemd/system/jrsoctriage-interface.service`, then run `sudo systemctl daemon-reload` and `sudo systemctl restart jrsoctriage-interface`.
 
-7. Log in with the username, password, and TOTP code you just created.
+5. Log in with the username, password, and TOTP code you just created. Sections 4 through 11 are all done in this interface.
 
 ---
 
@@ -396,108 +395,56 @@ This is recommended for any deployment using cloud LLMs in environments with pri
 
 ---
 
-## Section 12: Verify the Pipeline Works
+## Section 12: Start and Verify the Pipeline
 
 ### What we are doing, and why
 
-Before promoting to systemd, you should verify the pipeline runs correctly with your configuration. Run it manually first, watch the logs, and confirm alerts are being processed end-to-end.
+With configuration saved, start the pipeline service from the interface, watch it work, and confirm alerts are being processed end-to-end.
 
 ### Steps
 
-1. Open a second SSH session to the jrSOCtriage host (keep the interface running in the first one).
+1. In the web interface, click the **Restart** tab and click **Restart jrsoctriage**. This starts the pipeline service (restart starts a stopped service) and shows its first lines of startup output, so configuration errors show up immediately.
 
-2. In the second session, change to the install directory and start the pipeline:
-
-   ```bash
-   cd /opt/jrsoctriage
-   sudo python3 main.py
-   ```
-
-3. Watch the output. Within a few seconds you should see log lines like:
+2. Click the **Journal** tab and click **Start**. Live log lines stream into the panel as the pipeline processes alerts. You can follow the same log from a shell with `sudo journalctl -u jrsoctriage -f`. Within a poll cycle or two you should see lines like:
 
    ```
-   [INFO] ingest: Read N alerts at or above level 0
-   [INFO] enrich: Enriching alert ...
-   [INFO] llm_caller: Sending prompt to ...
-   [INFO] llm_caller: Verdict: SUPPRESS / NOTE / NOTIFY
-   [INFO] gelf_shipper: Shipped to Graylog: RULE|HOST
+   [INFO] __main__: Pipeline ready - entering main loop
+   [INFO] __main__: Cycle 1: N new alert(s)
+   [INFO] llm_caller: Sending prompt (N chars) to LLM (strategy=fallback)
+   [INFO] llm_caller: [endpoint-name] model responded in N.Ns (N chars)
+   [INFO] gelf_shipper: Shipped to Graylog: RULE|HOST gelf_gap_s=... process_time_s=...
+   [INFO] __main__: Triage: RULE|HOST | [level] VERDICT / CONFIDENCE
    ```
 
-4. In another session, watch live triage activity through the interface. In the web interface, click the **Journal** tab and click **Start**. Live log lines stream into the panel as the pipeline processes alerts.
+   On a new install, expect many `Escalation override ... first seen in 14-day window` lines at first: the database has no history yet, so the first occurrence of every rule goes to the LLM. This tapers off as history builds.
 
-5. Trigger a test alert to verify NOTIFY → email path. The simplest test: SSH into a host with a Wazuh agent and run a deliberately-failing login or another action that triggers a known rule. Within a minute, you should see:
+3. Trigger a test alert to verify the NOTIFY → email path. The simplest test: SSH into a host with a Wazuh agent and run a deliberately-failing login or another action that triggers a known rule. Within a minute, you should see:
    - The alert appear in the Journal tab
    - A NOTIFY email arrive at your configured address (if the LLM verdict was NOTIFY)
    - The alert appear in Graylog under `_exists_:jrsoc_org`
 
-6. If everything works, stop the manual pipeline run with `Ctrl+C`. You are ready for systemd.
-
-7. If something does not work, the Journal tab and the systemd journal (`sudo journalctl -u jrsoctriage -f`) are your primary debugging tools. See `running_instructions.txt` → TROUBLESHOOTING for common issues.
+4. If something does not work, the Journal tab and the systemd journal (`sudo journalctl -u jrsoctriage -f`) are your primary debugging tools. See `running_instructions.txt` → TROUBLESHOOTING for common issues. After changing configuration, use **Restart** again to apply it.
 
 ---
 
-## Section 13: Promote to Systemd
+## Section 13: Confirm the Services Start on Boot
 
 ### What we are doing, and why
 
-Running the pipeline manually is fine for testing but not for production. Systemd handles automatic startup on boot, automatic restart on crash, and proper logging to the system journal. The setup script has already updated the unit files with your install paths, so this section is mostly copy commands.
+Both services were enabled in Section 3, so systemd starts them on boot and restarts them if they crash. This is a quick check that nothing was missed.
 
 ### Steps
 
-1. Stop any manually-running instances. In the SSH sessions where you started `interface.py` and `main.py` manually, press `Ctrl+C`.
-
-2. Copy the unit files to systemd's directory:
+1. Confirm both services are enabled and running:
 
    ```bash
-   sudo cp jrsoctriage.service /etc/systemd/system/
-   sudo cp jrsoctriage-interface.service /etc/systemd/system/
+   sudo systemctl is-enabled jrsoctriage jrsoctriage-interface
+   sudo systemctl status jrsoctriage jrsoctriage-interface --no-pager
    ```
 
-3. Reload systemd to pick up the new units:
+   Both should report `enabled` and `Active: active (running)`.
 
-   ```bash
-   sudo systemctl daemon-reload
-   ```
-
-4. Enable both services to start on boot:
-
-   ```bash
-   sudo systemctl enable jrsoctriage jrsoctriage-interface
-   ```
-
-5. Start the interface service first:
-
-   ```bash
-   sudo systemctl start jrsoctriage-interface
-   ```
-
-   Verify it is running:
-
-   ```bash
-   sudo systemctl status jrsoctriage-interface
-   ```
-
-   Then access the web interface again via SSH tunnel to confirm.
-
-6. Start the pipeline service:
-
-   ```bash
-   sudo systemctl start jrsoctriage
-   ```
-
-   Verify it is running:
-
-   ```bash
-   sudo systemctl status jrsoctriage
-   ```
-
-7. Tail the journal to confirm normal operation:
-
-   ```bash
-   sudo journalctl -u jrsoctriage -f
-   ```
-
-   You should see the same log lines you saw when you ran `main.py` manually. Both services will now restart automatically on boot or crash.
+2. Optionally reboot the host and repeat step 1 to prove both come back on their own.
 
 ---
 
@@ -550,9 +497,19 @@ When a new release is available:
 
 ```bash
 cd /path/to/jrsoctriage
-git pull          # if installed from git
-sudo bash setup.sh  # safe to re-run; updates dependencies
+git pull            # if installed from git
+sudo bash setup.sh  # safe to re-run; updates dependencies and systemd/ unit files
 sudo systemctl restart jrsoctriage jrsoctriage-interface
+```
+
+`setup.sh` never edits the repository's own files, so `git pull` applies cleanly. It rewrites the unit files in `systemd/`, but leaves the installed copies in `/etc/systemd/system` alone — that is where local changes such as `--port` belong. If a release changes the unit files, `setup.sh` tells you and shows the `diff` command to compare them; copy the new version over only if you want it.
+
+**Updating from 1.1.8 or earlier:** older versions of `setup.sh` edited the tracked unit files in place, so the first `git pull` after upgrading stops with "Your local changes ... would be overwritten". Discard those generated edits first, once:
+
+```bash
+git checkout -- jrsoctriage.service jrsoctriage-interface.service setup.sh
+git pull
+sudo bash setup.sh
 ```
 
 If `interface.py` or any pipeline module changed, both services need restart. Configuration changes through the web interface do not need a restart unless they touch rules.json, the LLM endpoints, or other restart-required settings (see the NOTE in `running_instructions.txt`).

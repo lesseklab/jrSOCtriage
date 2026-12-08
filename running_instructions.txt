@@ -1991,13 +1991,14 @@ RECOMMENDED: RUNNING AS A SYSTEMD SERVICE
 
 Running as a systemd service means jrSOCtriage starts automatically on boot,
 restarts automatically if it crashes, and logs to the system journal. To get
-started, make the script executable and run it:
+started, run setup from the install directory:
 
-  sudo chmod +x setup.sh
-  sudo ./setup.sh   
+  sudo ./setup.sh
 
-This will update the system units that ship with the project to include your
-install directory.
+(If your copy came from an archive that dropped the executable bit, use
+`sudo bash setup.sh`.) Among other things, setup.sh writes copies of the two
+unit files with your install directory filled in, to the systemd/ folder,
+and on a fresh install creates the first web-interface admin user.
 
 Two units ship with the project:
   jrsoctriage.service           - the pipeline (main.py, system Python)
@@ -2008,10 +2009,13 @@ for configuration and observation, the pipeline for actual triage work.
 
 BEFORE INSTALLING
 ------------------
-Both unit files have hardcoded paths assuming an install at
-/opt/jrsoctriage. If your install is elsewhere, edit BOTH files
-to update WorkingDirectory.  These hardcoded paths are replaced by setup.sh
-with the current install directory.
+The two .service files in the install directory are templates with
+hardcoded paths assuming an install at /opt/jrsoctriage. setup.sh never
+edits them; it writes copies with your actual install directory to
+systemd/ (which git ignores, so `git pull` stays clean). Install the
+copies from systemd/, not the templates. If you set up by hand without
+setup.sh, copy the templates and edit WorkingDirectory and ExecStart in
+both.
 
 The pipeline unit uses /usr/bin/python3 (system Python). This is correct
 because main.py only needs `requests`, which is typically installed
@@ -2026,17 +2030,20 @@ jrsoctriage-interface.service to /usr/bin/python3 instead.
 
 FIRST-RUN SETUP FOR INTERFACE
 ------------------------------
-The first time you start the interface, it drops into a terminal flow to
-create the first admin user (prompts for username, password, scans QR code
-for TOTP). Systemd has no terminal, so this WILL NOT work under systemd.
+The interface needs one admin user before it can be used. Creating it is a
+terminal flow (username, password, QR code for TOTP), and systemd has no
+terminal, so it cannot happen inside the service.
 
-Run interface.py manually ONCE before installing the systemd unit:
+setup.sh does this for you on a fresh install when run from an interactive
+terminal. If it was skipped (no terminal, or interrupted), run it yourself
+before starting the interface service:
 
   cd /path/to/jrsoctriage
-  sudo ./venv/bin/python3 interface.py
+  sudo ./venv/bin/python3 interface.py --init-auth
 
-Complete the first-user prompts, then Ctrl+C to stop. Subsequent additional
-users can be added via `interface.py --add-user`.
+--init-auth creates the user and exits without starting the web server; it
+does nothing if a user already exists. Additional users can be added with
+`interface.py --add-user` or from the Users tab.
 
 Note: The pipeline (main.py) runs using the system Python environment. The 
 web interface uses a separate virtual environment to isolate its 
@@ -2044,8 +2051,11 @@ dependencies.
 
 STEP 1: Copy the service unit files
 ------------------------------------
-sudo cp jrsoctriage.service /etc/systemd/system/
-sudo cp jrsoctriage-interface.service /etc/systemd/system/
+sudo cp systemd/jrsoctriage.service systemd/jrsoctriage-interface.service /etc/systemd/system/
+
+Local changes (for example --port on the interface's ExecStart) go in the
+installed copies in /etc/systemd/system. setup.sh never touches those; on a
+later run it tells you if a new version's unit files differ from them.
 
 STEP 2: Reload systemd
 -----------------------
@@ -2397,6 +2407,11 @@ To use a different port:
 To specify a config file explicitly:
 
   sudo ./venv/bin/python3 interface.py --config /path/to/config.json
+
+To create the first admin user and exit without starting the web
+server (setup.sh runs this for you on a fresh install):
+
+  sudo ./venv/bin/python3 interface.py --init-auth
 
 To add a new authentication user from the terminal (GUI Add User
 in the Users tab is also supported; see interface_guide.txt → USERS

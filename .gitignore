@@ -1,0 +1,27 @@
+# Per-install state created by setup.sh and the running services.
+# None of these belong in the repo; several hold credentials.
+
+# Unit files written by setup.sh with this install's paths
+/systemd/
+
+# Interface virtual environment
+/venv/
+
+# Working copies of the *.json.sample files, plus runtime state
+/config.json
+/hosts.json
+/roles.json
+/rules.json
+/users.json
+/domain.json
+/anonymization.json
+/ip_aliases.json
+/interface_auth.json
+
+# Database, log and ingest position
+/jrsoc.db
+/jrsoc.db-*
+/jrsoc.log
+/.ingest_position*
+
+__pycache__/

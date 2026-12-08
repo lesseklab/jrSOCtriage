@@ -958,10 +958,14 @@ Username matching is case-sensitive. "Admin" and "admin" are
 different users.
 
 First-run setup:
-  When interface.py starts and finds no auth file, it prompts
-  in the terminal for username, password, and generates a TOTP
-  secret. A QR code is printed in the terminal for scanning
-  with an authenticator app.
+  setup.sh creates the first user on a fresh install by running
+  `interface.py --init-auth`, which prompts in the terminal for
+  username and password, generates a TOTP secret, and prints a
+  QR code for scanning with an authenticator app. To run it by
+  hand: sudo ./venv/bin/python3 interface.py --init-auth
+  (it does nothing if a user already exists). interface.py
+  started without --init-auth also runs this flow when it finds
+  no auth file.
 
 Adding a user (GUI):
   1. Open the Users tab in the web interface.

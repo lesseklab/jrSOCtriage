@@ -639,10 +639,14 @@ def _interactive_create_user(existing_usernames=None):
     }
 
 
-def setup_first_user():
+def setup_first_user(starting_interface=True):
     """
     First-run setup. Called when no auth file exists.
     Prompts for username/password, generates TOTP, saves auth file.
+
+    starting_interface is False when called through --init-auth (setup.sh
+    runs that during install), so the closing line doesn't claim the web
+    server is about to start.
     """
     print("\n" + "="*60)
     print("  jrSOCtriage Web Interface — First Run Setup")
@@ -653,7 +657,26 @@ def setup_first_user():
     user = _interactive_create_user()
     auth = {"users": [user]}
     save_auth(auth)
-    print(f"  Auth saved. Starting interface...\n")
+    if starting_interface:
+        print(f"  Auth saved. Starting interface...\n")
+    else:
+        print(f"  Auth saved to {get_auth_path()}\n")
+
+
+def init_auth_cli():
+    """
+    Create the first admin user and exit without starting the web server.
+    Invoked by the --init-auth CLI flag (setup.sh runs it on a fresh
+    install). Does nothing if an auth file already exists, so it is safe
+    to run again.
+    """
+    auth_path = get_auth_path()
+    if os.path.exists(auth_path):
+        print(f"  Auth file already exists at {auth_path} — nothing to do.")
+        print(f"  To add another user: sudo ./venv/bin/python3 interface.py --add-user")
+        return 0
+    setup_first_user(starting_interface=False)
+    return 0
 
 
 def add_user_cli():
@@ -6521,6 +6544,13 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument(
+        "--init-auth",
+        action="store_true",
+        help="Create the first admin user (username, password, TOTP) and "
+             "exit without starting the web server. Does nothing if the "
+             "auth file already exists. setup.sh runs this on a fresh install.",
+    )
+    parser.add_argument(
         "--add-user",
         action="store_true",
         help="Add a new authentication user via terminal prompts and exit. "
@@ -6532,7 +6562,10 @@ if __name__ == "__main__":
 
     CONFIG_PATH = args.config
 
-    # CLI subcommand: add a user, then exit. Does not start the web server.
+    # CLI subcommands: create the first user / add a user, then exit.
+    # Neither starts the web server.
+    if args.init_auth:
+        sys.exit(init_auth_cli())
     if args.add_user:
         sys.exit(add_user_cli())
 

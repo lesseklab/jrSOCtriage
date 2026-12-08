@@ -19,11 +19,15 @@
 #   5. Installs INTERFACE dependencies into it (interface_requirements.txt)
 #   6. Sets restrictive permissions (mode 600) on existing config files
 #   7. Initializes state files from their .sample templates
-#   8. Patches the systemd unit files with the real install path
+#   8. Writes systemd unit files with the real install path to ./systemd/
+#      (the tracked unit files are templates and are never edited, so
+#      `git pull` stays clean when you update)
 #   9. Smoke-tests that both halves actually import
-#  10. Prints next steps
+#  10. On a fresh install, creates the first web-interface admin user
+#  11. Prints next steps (last, so they stay on screen)
 #
-# Re-running this script is safe — it skips work that's already done.
+# Re-running this script is safe — it skips work that's already done. To
+# update an existing install: git pull, then sudo bash setup.sh again.
 #
 # Override the Python binary with: PYTHON_BIN=python3.14 bash setup.sh
 
@@ -264,32 +268,36 @@ if [ "$SAMPLES_FOUND" -eq 0 ]; then
 fi
 echo "[OK] state files checked"
 
-# --- Fix systemd service paths -----------------------------------------------
-# Both unit files ship with /opt/jrsoctriage as the default install
-# path. If the operator is running setup.sh from a different location, the
-# unit files would be wrong on copy. Patch them in place so they reflect the
-# actual install location.
-echo "[..] Updating systemd service files with install path"
+# --- systemd unit files -------------------------------------------------------
+# jrsoctriage.service and jrsoctriage-interface.service in the repo are
+# templates (default install path /opt/jrsoctriage). Write copies with this
+# install's real paths into ./systemd/, which git ignores. The tracked files
+# are left untouched so `git pull` never conflicts on them. Local changes
+# (for example --port on the interface) belong in the installed copies in
+# /etc/systemd/system, which this script never touches.
+UNIT_DIR="$INSTALL_DIR/systemd"
+echo "[..] Writing systemd unit files for this install to $UNIT_DIR/"
+mkdir -p "$UNIT_DIR"
 
-# jrsoctriage.service (pipeline)
 if [ -f "$INSTALL_DIR/jrsoctriage.service" ]; then
-    sed -i "s|^WorkingDirectory=.*|WorkingDirectory=$INSTALL_DIR|" "$INSTALL_DIR/jrsoctriage.service"
-    sed -i "s|^ExecStart=.*|ExecStart=$PYTHON_ABS main.py|" "$INSTALL_DIR/jrsoctriage.service"
-    echo "    updated jrsoctriage.service (ExecStart=$PYTHON_ABS main.py)"
+    sed -e "s|^WorkingDirectory=.*|WorkingDirectory=$INSTALL_DIR|" \
+        -e "s|^ExecStart=.*|ExecStart=$PYTHON_ABS main.py|" \
+        "$INSTALL_DIR/jrsoctriage.service" > "$UNIT_DIR/jrsoctriage.service"
+    echo "    wrote systemd/jrsoctriage.service (ExecStart=$PYTHON_ABS main.py)"
 else
-    echo "    WARNING: jrsoctriage.service not found"
+    echo "    WARNING: jrsoctriage.service template not found"
 fi
 
-# jrsoctriage-interface.service (web interface)
 if [ -f "$INSTALL_DIR/jrsoctriage-interface.service" ]; then
-    sed -i "s|^WorkingDirectory=.*|WorkingDirectory=$INSTALL_DIR|" "$INSTALL_DIR/jrsoctriage-interface.service"
-    sed -i "s|^ExecStart=.*interface.py.*|ExecStart=$VENV_DIR/bin/python3 interface.py|" "$INSTALL_DIR/jrsoctriage-interface.service"
-    echo "    updated jrsoctriage-interface.service"
+    sed -e "s|^WorkingDirectory=.*|WorkingDirectory=$INSTALL_DIR|" \
+        -e "s|^ExecStart=.*interface.py.*|ExecStart=$VENV_DIR/bin/python3 interface.py|" \
+        "$INSTALL_DIR/jrsoctriage-interface.service" > "$UNIT_DIR/jrsoctriage-interface.service"
+    echo "    wrote systemd/jrsoctriage-interface.service"
 else
-    echo "    WARNING: jrsoctriage-interface.service not found"
+    echo "    WARNING: jrsoctriage-interface.service template not found"
 fi
 
-echo "[OK] service files updated"
+echo "[OK] service files written"
 
 # --- Smoke test --------------------------------------------------------------
 # Two checks, because neither alone is sufficient.
@@ -300,22 +308,32 @@ echo "[OK] service files updated"
 #     then surfaces only when the service starts and hits that code path.
 #     Walking the AST finds those deferred imports; a plain import cannot.
 #     This is the check that would have caught the missing lag_logger.
+#     The pipeline modules are resolved with system Python (what the
+#     pipeline service runs) and interface.py with the venv Python (what
+#     the interface service runs), so the interface's Flask/bcrypt/pyotp/
+#     qrcode are not required in system Python.
 #
 # (2) Import each pipeline module for real, which is what catches a missing
 #     third-party dependency.
 echo "[..] Verifying the distribution is complete"
 SMOKE_FAIL=0
 
-RESOLVE=$("$PYTHON_BIN" - "$INSTALL_DIR" <<'SMOKE_PY' 2>&1
+RESOLVE_PY=$(cat <<'SMOKE_PY'
 import ast
 import pathlib
 import sys
 
 root = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]           # "pipeline" or "interface"
 local = {p.stem for p in root.glob("*.py")}
 missing = set()
 
-for path in sorted(root.glob("*.py")):
+if mode == "interface":
+    targets = [root / "interface.py"]
+else:
+    targets = [p for p in sorted(root.glob("*.py")) if p.name != "interface.py"]
+
+for path in targets:
     try:
         tree = ast.parse(path.read_text())
     except SyntaxError as exc:
@@ -353,6 +371,8 @@ for item in sorted(missing):
     print("MISSING " + item)
 SMOKE_PY
 )
+RESOLVE=$( { "$PYTHON_BIN" -c "$RESOLVE_PY" "$INSTALL_DIR" pipeline;
+             "$VENV_DIR/bin/python3" -c "$RESOLVE_PY" "$INSTALL_DIR" interface; } 2>&1 )
 
 if [ -n "$RESOLVE" ]; then
     echo "    [!!] the distribution references things it does not contain:"
@@ -400,54 +420,94 @@ else
     exit 1
 fi
 
-# --- Done --------------------------------------------------------------------
-cat <<EOF
+# --- First admin user (fresh install only) ------------------------------------
+# The web interface needs one admin user before it can be used. Create it
+# here, interactively, so the operator never has to run the interface by
+# hand. Skipped when the auth file already exists (an update), and when this
+# script is not attached to a terminal (the closing message then gives the
+# command to run).
+AUTH_FILE="$INSTALL_DIR/interface_auth.json"
+NEEDS_AUTH=0
+if [ ! -f "$AUTH_FILE" ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+        echo
+        echo "[..] Creating the first web-interface admin user"
+        if ! (cd "$INSTALL_DIR" && "$VENV_DIR/bin/python3" interface.py --init-auth \
+                --config "$INSTALL_DIR/config.json"); then
+            echo "    [!!] first-user setup did not complete"
+        fi
+    fi
+    [ -f "$AUTH_FILE" ] || NEEDS_AUTH=1
+fi
 
-===============================================
-  Setup complete!
-===============================================
+# --- Done ----------------------------------------------------------------------
+# Next steps are printed LAST so they are what's on screen when this ends.
+INSTALLED=0
+[ -f /etc/systemd/system/jrsoctriage.service ] && INSTALLED=1
 
-The interface venv is at:
-    $VENV_DIR
+echo
+echo "==============================================="
+echo "  Setup complete!"
+echo "==============================================="
+echo
+echo "  Install dir : $INSTALL_DIR"
+echo "  Pipeline    : $PYTHON_ABS main.py (system Python)"
+echo "  Interface   : $VENV_DIR/bin/python3 interface.py (venv)"
+echo
 
-Run the interface manually (REQUIRED for first-run user creation):
-    sudo $VENV_DIR/bin/python3 interface.py
-
-This step creates the initial admin user and TOTP setup.
-The interface service will NOT work correctly until this is done.
-
-------------------------------------------------------------
-
-Systemd service installation:
-
-1. Copy service files:
-    sudo cp jrsoctriage.service /etc/systemd/system/
-    sudo cp jrsoctriage-interface.service /etc/systemd/system/
-
-2. Reload systemd:
-    sudo systemctl daemon-reload
-
-3. Enable services to start on boot:
-    sudo systemctl enable jrsoctriage-interface
-    sudo systemctl enable jrsoctriage
-
-4. Start the interface service:
-    sudo systemctl start jrsoctriage-interface
-
-5. Start the pipeline service:
-    sudo systemctl start jrsoctriage
-
-------------------------------------------------------------
-
-Notes:
-
-- Service files have been updated automatically with:
-      WorkingDirectory = $INSTALL_DIR
-
-- The interface uses the venv Python:
-      $VENV_DIR/bin/python3
-
-- The pipeline (main.py) uses system Python:
-      $PYTHON_ABS
-
-EOF
+if [ "$INSTALLED" -eq 1 ]; then
+    # Update of an existing install.
+    CHANGED=""
+    for unit in jrsoctriage.service jrsoctriage-interface.service; do
+        if [ -f "$UNIT_DIR/$unit" ] && [ -f "/etc/systemd/system/$unit" ] \
+                && ! cmp -s "$UNIT_DIR/$unit" "/etc/systemd/system/$unit"; then
+            CHANGED="$CHANGED $unit"
+        fi
+    done
+    if [ -n "$CHANGED" ]; then
+        echo "The installed unit files in /etc/systemd/system differ from the ones"
+        echo "written for this version (local edits such as --port also show up here)."
+        echo "Compare, and copy only if you want the new version:"
+        for unit in $CHANGED; do
+            echo "    diff -u /etc/systemd/system/$unit systemd/$unit"
+        done
+        echo
+    fi
+    if [ "$NEEDS_AUTH" -eq 1 ]; then
+        echo "No web-interface user exists yet. Create one first:"
+        echo "    sudo ./venv/bin/python3 interface.py --init-auth"
+        echo
+    fi
+    echo "Next step — restart both services to load this version:"
+    echo "    sudo systemctl restart jrsoctriage jrsoctriage-interface"
+    echo
+else
+    # Fresh install.
+    STEP=1
+    if [ "$NEEDS_AUTH" -eq 1 ]; then
+        echo "$STEP. Create the first web-interface admin user (it was not created"
+        echo "   because this script was not run from a terminal, or was interrupted):"
+        echo "       sudo ./venv/bin/python3 interface.py --init-auth"
+        echo
+        STEP=$((STEP + 1))
+    fi
+    echo "$STEP. Install and enable the systemd units written for this install:"
+    echo "       sudo cp systemd/jrsoctriage.service systemd/jrsoctriage-interface.service /etc/systemd/system/"
+    echo "       sudo systemctl daemon-reload"
+    echo "       sudo systemctl enable jrsoctriage-interface jrsoctriage"
+    echo
+    STEP=$((STEP + 1))
+    echo "$STEP. Start the web interface:"
+    echo "       sudo systemctl start jrsoctriage-interface"
+    echo
+    STEP=$((STEP + 1))
+    echo "$STEP. Open the interface and configure jrSOCtriage (getting_started.md,"
+    echo "   Sections 4-11). On this host: http://127.0.0.1:9090"
+    echo "   From another machine, tunnel first, then open the same URL:"
+    echo "       ssh -L 9090:127.0.0.1:9090 $(logname 2>/dev/null || echo youruser)@$(hostname)"
+    echo "   Log in, fill in the Config tab, and click Save Config."
+    echo
+    STEP=$((STEP + 1))
+    echo "$STEP. Start the pipeline: on the Restart tab, click Restart."
+    echo
+fi
