@@ -19,7 +19,7 @@ Confirm the following are running and reachable from the host where jrSOCtriage 
 - **Wazuh manager** — required. jrSOCtriage reads `alerts.json` from the Wazuh manager. jrSOCtriage reads only alerts written to alerts.json. Logs that do not trigger Wazuh rules will not enter the pipeline. For system logs jrSOCtriage uses graylog.  At a high level, the pipeline is: Wazuh → jrSOCtriage → Graylog, with optional context from Graylog, Zeek, and ntopng. If your Wazuh runs on a different host, you will need shared storage or a sync mechanism to make that file readable from the jrSOCtriage host.
 - **Graylog server** — required. Used for both context logs (input) and verdict logging (output). JrSOCtriage without Graylog works, but jrSOCtriage without Graylog produces no audit trail for SUPPRESS verdicts and very limited operational visibility.
 - **Linux host with Python 3.13 or 3.14** — required. The jrSOCtriage host. Tested on Ubuntu 25.10 and 26.04 LTS. The `whois` command-line tool must be installed (`sudo apt install whois` or `sudo dnf install whois`) — jrSOCtriage shells out to it for external IP enrichment. If `whois` is not available, those enrichments are silently skipped and the operator may not realize why org/netname fields are blank.
-- **An LLM endpoint** — required. Either a local Ollama instance with a capable model (gemma4:26b on a 24GB GPU is the reference configuration) OR a paid API key for one of the supported cloud LLMs (Anthropic Claude, OpenAI GPT, Google Gemini).
+- **An LLM endpoint** — required. Either a local LLM server OR a paid API key for one of the supported cloud LLMs (Anthropic Claude, OpenAI GPT, Google Gemini). The reference local configuration is **Qwen4-35B-A3B on llama.cpp**: the UD-Q3_K_XL quant on a 24GB GPU (RTX 3090 / 4090 / 5090), or the UD-IQ2_XS quant on a *fast* 16GB GPU (RTX 5080 tested; RTX 5070 Ti, 4080 Super and 4080 expected to work but untested). Slow 16GB cards (e.g. RTX 5060 Ti 16GB) and smaller models are not recommended. The LLM host also needs about 11 GB of free system RAM for this model. gemma4:26b on Ollama or llama.cpp with a 24GB GPU is the validated alternative — lower triage quality, but reliable. See `running_instructions.txt` → MODEL SELECTION for the exact launch commands.
 - **Outbound network access** if using cloud LLMs and AbuseIPDB enrichment.
 
 Optional but recommended infrastructure:
@@ -142,7 +142,7 @@ jrSOCtriage's primary input is the Wazuh `alerts.json` file. Wazuh writes one JS
 
 4. Scroll to the bottom of the Config tab and click **Save Config**. You should see a green confirmation. If you see an error, the path is wrong or the file is not readable by root.
 
-5. Navigate to the **Restart** tab and restart the service. The pipeline must be restarted for new LLM endpoint settings to take effect.
+5. Navigate to the **Restart** tab and restart the service. The pipeline must be restarted for new source settings to take effect.
 
 ---
 
@@ -187,33 +187,48 @@ The more accurate this inventory is, the better the LLM's verdicts will be. You 
 
 jrSOCtriage uses an LLM to decide whether each alert is NOTIFY-worthy, NOTE-worthy, or SUPPRESS-able. Without an LLM endpoint configured, the pipeline cannot triage anything — it would dedup and pass alerts through but not assign verdicts.
 
-You can configure one or more endpoints. Multiple endpoints chain together as a failover sequence or multi-threaded round robin.  In fail-over if the first endpoint fails, the next is tried. In round robin, each endpoint multiplied by the max concurrent (within the limit for max LLM Workers)fires before moving to the next endpoint.  The recommended starting configuration is one local Ollama endpoint and one cloud endpoint as backup.
+You can configure one or more endpoints. Multiple endpoints chain together as a failover sequence or multi-threaded round robin.  In fail-over if the first endpoint fails, the next is tried. In round robin, each endpoint multiplied by the max concurrent (within the limit for max LLM Workers) fires before moving to the next endpoint, and a call that fails is retried on the other endpoints. The recommended starting configuration is one local llama.cpp endpoint running Qwen4-35B-A3B and one cloud endpoint as backup.
+
+Before you start, the local LLM server should already be running. The exact `llama-server` launch commands for a 24GB card (Linux, systemd) and a 16GB card (Windows) are in `running_instructions.txt` → MODEL SELECTION. On a Windows LLM host, set NVIDIA Control Panel → Manage 3D Settings → CUDA – Sysmem Fallback Policy to "Prefer No Sysmem Fallback" first; otherwise a model that doesn't quite fit in VRAM loads anyway and runs about ten times slower.
 
 ### Steps
 
 1. In the web interface, on the **Config** tab, in the **LLM** card, click **Add Endpoint**.
 
-2. For a local Ollama endpoint:
+2. For a local llama.cpp endpoint (recommended):
+   - In the **Type** dropdown, select `llamacpp`.
+   - In the **Endpoint** field, enter the URL of your llama-server (e.g., `http://192.168.30.30:8080`).
+   - In the **Model** field, enter a label for your logs, such as `Qwen4-35B-A3B-UD-Q3_K_XL`. llama-server answers with whatever model it was started with; this field does not choose the model.
+   - Leave **API Key** empty.
+   - In the **Timeout** field, enter `45`. Most calls finish in under 15 seconds, but genuinely hard alerts (new administrator accounts, SAM registry changes, domain-controller logons) can take 30-45 seconds, and those are the verdicts you least want to lose.
+   - In the **Max Concurrent** field, enter `1`, to match llama-server's `--parallel 1`.
+
+   If you have two local GPUs, add one endpoint per llama-server, each with its own name and URL, so you can see which card answered each alert.
+
+   For a local Ollama endpoint (gemma4:26b, the validated alternative):
    - In the **Type** dropdown, select `ollama`.
    - In the **Endpoint** field, enter the URL of your Ollama server (e.g., `http://192.168.30.30:11434`).
    - In the **Model** field, enter the model name (e.g., `gemma4:26b`).
    - Leave **API Key** empty.
-   - In the **Timeout** field, leave the default (typically 90 seconds, sufficient for a 27b model on a 24GB GPU).
+   - In the **Timeout** field, enter `30` (the reference value for gemma4:26b on a 24GB GPU).
+   - In the **Max Concurrent** field, enter `1`.
 
 3. To add a cloud failover endpoint, click **Add Endpoint** again:
    - For Anthropic: Type `anthropic`, Endpoint `https://api.anthropic.com/v1/messages`, Model `claude-haiku-4-5-20251001`, API Key `<your-anthropic-key>`.
-   - For OpenAI: Type `openai`, Endpoint `https://api.openai.com/v1/chat/completions`, Model `gpt-4o-mini`, API Key `<your-openai-key>`.
-   - For Gemini: Type `gemini`, Endpoint `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`, API Key `<your-gemini-key>`.
+   - For OpenAI: Type `openai`, Endpoint `https://api.openai.com/v1/chat/completions`, Model `gpt-4o-mini` or `gpt-6-luna`, API Key `<your-openai-key>`.
+   - For Gemini: Type `gemini`, Endpoint `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`, API Key `<your-gemini-key>`. Gemini 2.5 Flash is often unavailable even on the paid tier, so don't make it your only cloud fallback; `gemini-3-flash-preview` is the more reliable Gemini option.
+
+   Which cloud model to use as the fallback behind a local model depends on what you care about more. **GPT-4o mini** is the choice for responsiveness: about 2 seconds per call, even on hard alerts, and the lowest measured cost per call (~$0.0007). **GPT-6 Luna** is the choice for triage quality: routine calls also take about 2 seconds, but hard alerts can take much longer, so set its **Timeout** above 30 seconds; it costs slightly more (~$0.0008 per call). If the cloud model will be your primary endpoint at high volume, use GPT-4o mini. Enable anonymization for any cloud endpoint (Section 11).
 
 4. Order matters.  Within the config tab, on the LLM endpoints card, set the priority for each endpoint to set the order for fail-over or round robin.   
 
-5. In the **Strategy** dropdown above the endpoint list, leave the default (`round_robin` or `failover` depending on your version or preference).
+5. In the **Strategy** dropdown above the endpoint list, choose `fallback` for one local endpoint with a cloud endpoint behind it: the local model handles everything and the cloud model only sees calls the local one couldn't finish. Choose `round_robin` if you have two local GPUs, so calls alternate between them, and give the cloud endpoint a lower priority as the last resort.
 
 6. Click **Save Config** at the bottom of the tab.
 
 7. Navigate to the **Restart** tab and restart the service. The pipeline must be restarted for new LLM endpoint settings to take effect. 
 
-The LLM endpoint will be exercised for real when the pipeline processes its first alert in Section 12. There is no standalone "test endpoint" feature in the current release — verification happens by watching real triage activity in the Journal tab. If you need to verify endpoint reachability separately before that, you can hit the endpoint with `curl` from the jrSOCtriage host. If no context logs appear during triage, verify Graylog connectivity and credentials.
+The LLM endpoint will be exercised for real when the pipeline processes its first alert in Section 12. There is no standalone "test endpoint" feature in the current release — verification happens by watching real triage activity in the Journal tab. If you need to verify endpoint reachability separately before that, you can hit the endpoint with `curl` from the jrSOCtriage host (for llama.cpp, `curl http://your-llm-host:8080/health`). If no context logs appear during triage, verify Graylog connectivity and credentials.
 
 ---
 
@@ -358,7 +373,7 @@ If you have not deployed Zeek or ntopng, skip this section. You can always add t
 
 If you use cloud LLMs (Anthropic, OpenAI, Gemini) and your alerts contain identifying information (real usernames, internal hostnames, internal IPs), anonymization replaces those identifiers with aliases before the prompt is sent. After the LLM responds, the aliases are mapped back to real values for your records.
 
-This is recommended for any deployment using cloud LLMs in environments with privacy or compliance concerns. For pure-local Ollama deployments, it is unnecessary overhead.
+This is recommended for any deployment using cloud LLMs in environments with privacy or compliance concerns. For pure-local deployments (llama.cpp or Ollama), it is unnecessary overhead.
 
 ### Steps
 

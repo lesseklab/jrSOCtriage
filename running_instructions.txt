@@ -54,9 +54,11 @@ CONFIGURATION A — Send everything to the LLM
   With min_rule_level lowered to 3 (or effectively no filtering),
   all ~2,400 deduplicated alerts per day are evaluated by the LLM.
   Sustained in continuous operation on a single Ollama node
-  (gemma4:26b on one RTX 3090) without backlog or saturation. This
-  produces roughly 50-80 NOTE events and 0-2 NOTIFY events per day
-  at the steady state reached after sustained tuning.
+  (gemma4:26b on one RTX 3090) without backlog or saturation, and
+  since December 2026 on llama.cpp running Qwen4-35B-A3B on the
+  same RTX 3090 (see MODEL SELECTION). This produces roughly 50-80
+  NOTE events and 0-2 NOTIFY events per day at the steady state
+  reached after sustained tuning.
 
   This is the recommended configuration if you have local LLM
   capacity and want maximum visibility. NOTE events surface
@@ -421,6 +423,29 @@ combination. Other operators with newer GPUs, better cooling,
 lower ambient temperatures, or different workload patterns should
 expect different rates.
 
+A later measurement on the same RTX 3090 put the gemma4:26b
+llama.cpp rate at about 0.42% of calls timing out at a 30-second
+limit — roughly 10-15 per day at this lab's volume, consistent
+with the range above.
+
+Qwen4-35B-A3B on llama.cpp (current reference, December 2026):
+the same RTX 3090 running Unsloth's UD-Q3_K_XL quant timed out on
+1 of 1,298 calls (0.08%) over a 25-hour run at a 45-second limit —
+roughly 1-2 FAILED per day at ~2,400 calls/day without fallback.
+The same test ran an RTX 5080 (16 GB) on the UD-IQ2_XS quant
+against the identical alert stream: 3 timeouts in 1,294 calls
+(0.23%) plus one parse failure caused by an undersized context
+window. Two distinct behaviours drive the slow tail, and both are
+reasoning, not thermal: genuinely hard alerts (SAM registry
+changes, account management, domain-controller logons) take
+30-45 seconds on BOTH quants, and the 2-bit quant occasionally
+runs away on an ordinary alert (thousands of tokens, still
+generating at the timeout) that the 3-bit quant finishes in 10-15
+seconds. This is why the reference timeout is 45 seconds rather
+than 30 — at 30 seconds both cards would have lost 4 verdicts
+(0.31%), and the lost ones are the hard alerts. See MODEL
+SELECTION and SETTING THE PER-ENDPOINT CALL TIMEOUT.
+
 Failures on either engine concentrate on genuinely-hard alerts
 where the local model's reasoning budget is insufficient to reach
 a confident verdict within the request timeout — by definition the
@@ -534,7 +559,10 @@ AND the same per-call speed: measured ~$0.0007/call at
 the same prompt sizes (its token pricing, $0.15/1M in and
 $0.60/1M out, is roughly 0.375× GPT-4.1-mini's — well under
 half), which brings the same volumes to roughly $60/year
-(filtered) and $600/year (escalate-everything). The same-speed
+(filtered) and $600/year (escalate-everything). GPT-6 Luna measured
+~$0.000814 per uncached call on the same prompts — about 16% above
+GPT-4o mini despite its lower per-token list price — or roughly
+$70/year (filtered) and $710/year (escalate-everything). The same-speed
 claim is now measured head-to-head in clean current samples: on
 this project's full-fat prompts GPT-4.1-mini runs ~2.1s median
 (15 calls) and GPT-4o mini ~2.0-2.2s median (two 19-call samples)
@@ -2582,18 +2610,37 @@ VERIFYING THE PIPELINE IS WORKING
 9. Watch for FAILED verdicts:
    Search Graylog for: gl2_llm_verdict:"FAILED"
 
-   FAILED is the synthetic verdict the pipeline emits when ALL
-   configured LLM endpoints fail for a single alert. It is not
-   a parsing failure or a content filter — it means the pipeline
-   tried every endpoint in your strategy and got no usable
-   response from any of them.
+   FAILED is the verdict the pipeline records when it cannot get
+   a usable verdict for an alert. Two paths lead to it:
+
+     - Every configured endpoint failed (timeout, connection
+       error, HTTP error). The pipeline tried every endpoint in
+       your strategy — including failover inside round_robin —
+       and got no response from any of them.
+     - An endpoint DID respond, but the response contains no
+       parseable VERDICT. The most common cause on local
+       llama.cpp is an undersized context window: a very large
+       prompt fills the context, the model is cut off mid-
+       reasoning, the content channel is empty, and the pipeline
+       falls back to the reasoning text, which has no VERDICT line.
+       The journal shows "content empty; using reasoning_content"
+       followed by "LLM parse error - no VERDICT found". In the
+       current release a parse failure is NOT retried on another
+       endpoint. Fix it by raising llama-server's -c (see MODEL
+       SELECTION).
 
    RECOMMENDATION: configure a cloud API endpoint as failover.
    This is not an optional nicety — the economics are decisive.
    This lab's production numbers: local-primary (gemma4:26b on an
-   RTX 3090) averages ~10 alerts/day that the local model cannot
-   close within the request timeout. With failover configured,
+   RTX 3090) averaged ~10 alerts/day that the local model cannot
+   close within the request timeout; the current Qwen4-35B-A3B
+   reference averages ~1-2/day at a 45-second timeout. (During
+   December 2026 model evaluation the lab ran WITHOUT cloud
+   fallback, deliberately, so every timeout surfaced as FAILED and
+   was easy to count in Graylog. That is a testing configuration,
+   not a recommendation.) With failover configured,
    each of those goes to gpt-4o-mini at roughly $0.0007 per call
+   (or GPT-6 Luna at roughly $0.0008 per uncached call)
    — well under a penny a day for a clean verdict on exactly the
    alerts that most benefit from a smarter model. Without
    failover, those same alerts ship as FAILED and an analyst has
@@ -2601,14 +2648,17 @@ VERIFYING THE PIPELINE IS WORKING
 
    Expected rates from production observation:
      - With cloud fallback configured (this lab: gemma4:26b →
-       gpt-4o-mini): FAILED is vanishingly rare. The failures
+       gpt-4o-mini; same pattern with Qwen4-35B-A3B): FAILED is
+       vanishingly rare. The failures
        concentrate on genuinely-hard alerts where the local model
        cannot reach a confident verdict within the request timeout
        — by definition the alerts that most benefit from a smarter
        cloud model. The cloud model handles those in 4-6 seconds
        with a clean verdict.
-     - Single-endpoint local only: those ~10/day (at this lab's
-       volume; scale with yours) ship as FAILED instead.
+     - Single-endpoint local only: those alerts ship as FAILED
+       instead — ~10/day on gemma4:26b, ~1-2/day on Qwen4-35B-A3B
+       UD-Q3_K_XL at a 45s timeout (at this lab's volume; scale
+       with yours).
 
    Finding alerts that escalated to cloud fallover:
    With fallover configured, alerts where the local model failed
@@ -2880,8 +2930,10 @@ THROUGHPUT AND CONCURRENCY MODEL
 The pipeline scales horizontally for LLM calls (configurable workers)
 and is non-blocking for most enrichment work (DNS via dnspython,
 external-IP enrichment via per-IP cache). The remaining bottleneck
-is LLM call latency, not Python concurrency: each gemma4:26b call on
-local hardware takes 7-20 seconds depending on prompt size, and each
+is LLM call latency, not Python concurrency: each local LLM call
+takes several seconds to tens of seconds depending on prompt size
+and alert difficulty (Qwen4-35B-A3B on an RTX 3090: median ~7s,
+p99 ~19s, rare hard alerts up to ~45s; gemma4:26b: 7-20s), and each
 worker handles one call at a time.
 
 A practical sizing example, anchored on local Ollama:
@@ -3701,13 +3753,47 @@ No Zeek flows in alerts:
   - See ZEEK LOG PATH MODEL section for layout examples
 
 No LLM triage:
-  - Check Ollama is running on the LLM host
+  - Check Ollama or llama-server is running on the LLM host
   - Check llm.enabled is true in config.json
   - Check LLM endpoint is reachable: curl http://YOUR_OLLAMA_HOST:11434
+    (llama.cpp: curl http://YOUR_LLAMACPP_HOST:8080/health)
   - Check threshold criteria — alerts only reach the LLM if rule level
     >= min_rule_level, OR if an escalation override fires (abuse score,
     baseline spike, or always_include network). If all alerts are below
     level 6 and no escalation conditions are met, triaged will be 0.
+
+Local LLM suddenly slow, most calls time out (Windows LLM host):
+  - Signature: GPU at 100% utilization but low power draw (about
+    75 W on an RTX 5080), and llama-server reporting ~10x slower
+    generation than normal (~13 tokens/s instead of ~150).
+  - Cause: the model plus context no longer fits in VRAM and the
+    NVIDIA driver is silently spilling into system RAM. Something
+    else may have taken VRAM (a game, a browser with hardware
+    acceleration, a VM), or -c / the quant is too large.
+  - Fix: NVIDIA Control Panel → Manage 3D Settings → CUDA – Sysmem
+    Fallback Policy → "Prefer No Sysmem Fallback", then restart
+    llama-server. An oversized configuration now fails at load
+    instead of running slowly; reduce the quant or -c until it fits.
+
+FAILED verdict on an endpoint that answered (journal shows
+"content empty; using reasoning_content" then "LLM parse error -
+no VERDICT found"):
+  - The model was cut off before writing its final answer. On
+    llama.cpp the usual cause is a context window (-c) too small
+    for the prompt. Check the prompt size of the failed alert;
+    raise -c (32768 minimum, 65536 on 24GB cards), and check that
+    prompt_customization.strip_redundant_fields is true. See
+    THINKING-CAPABLE MODELS — THE TOKEN-BUDGET TRAP.
+
+Registry-change alert (syscheck) arrives hours after the change:
+  - Expected. Wazuh checks most registry keys on its scheduled
+    scan (default frequency 43200 seconds = 12 hours), not in real
+    time, so the alert fires at the next scan. jrSOCtriage centres
+    the host-log context window on the change time (syscheck
+    mtime_after) only when that time is within one hour of the
+    alert; for older changes the context window shows logs from
+    the scan time, not the change. Check the host's own logs
+    around the mtime in the alert if the context looks unrelated.
 
 No emails being sent:
   - Check email.enabled is true in config.json
@@ -4087,16 +4173,166 @@ MODEL SELECTION (read first)
 
 The LLM model you configure as your primary endpoint is the single
 most important decision for this project's value. Smaller models, or
-heavily quantized larger models, do not produce triage worth shipping
-to an analyst. This section explains what we have tested and what we
-recommend.
+heavily quantized larger models, generally do not produce triage
+worth shipping to an analyst — but how far a model can be quantized
+before it breaks is model-specific, and has to be validated per
+model (see the Qwen4 entry below). This section explains what we
+have tested and what we recommend.
 
 ------------------------------------------------------------
 TESTED AND RECOMMENDED
 ------------------------------------------------------------
 
-PRIMARY (LOCAL):
+PRIMARY (LOCAL) — RECOMMENDED:
+  Qwen4-35B-A3B (Unsloth dynamic GGUF quants) via llama.cpp.
+
+  Which quant for which card:
+    - 24 GB cards (RTX 3090 / 4090 / 5090): UD-Q3_K_XL. This is
+      the reference deployment (RTX 3090).
+    - Fast 16 GB cards: UD-IQ2_XS. Validated on an RTX 5080.
+      Cards with similar memory bandwidth — RTX 5070 Ti, RTX 4080
+      Super, RTX 4080 — should behave similarly but are UNTESTED.
+      Memory bandwidth is what sets generation speed, so slow
+      16 GB cards (e.g. RTX 5060 Ti 16 GB, ~448 GB/s) are not
+      recommended: per-call latency would run well past the
+      timeout guidance below.
+    - Validated on llama.cpp only. Ollama has not been tested
+      with this model.
+
+  Why it replaced gemma4:26b: in a similar VRAM footprint it
+  produces noticeably better triage — it reads Windows event
+  semantics correctly (logon types, subject vs. new-logon
+  account, what a SYSTEM-requested logon means), aims its
+  MISSING INFO commands at the exact logon ID, registry path or
+  service in front of it, and when host notes don't cover an
+  event it says so and asks the one question that would resolve
+  it. It is also somewhat faster per call than gemma4 on the same
+  RTX 3090, and times out far less often (0.08% vs ~0.42%).
+
+  Production data (December 2026, round robin across both cards
+  for 25 hours, so both saw the identical alert stream, 45-second
+  timeout, no cloud fallback):
+
+                         RTX 3090         RTX 5080
+                         UD-Q3_K_XL       UD-IQ2_XS
+    Calls                1,298            1,294
+    Median / mean        7.4s / 8.0s      5.9s / 6.6s
+    p99                  18.5s            15.1s
+    Would fail at 30s    4 (0.31%)        4 (0.31%)
+    Failed at 45s        1 (0.08%)        3 (0.23%) + 1 parse
+                                          failure (context)
+    NOTE / NOTIFY        12 / 1           14 / 0
+
+  Verdict decisions were equivalent between the two quants on the
+  same alerts. The 2-bit quant generates tokens faster (~149 vs
+  ~118 tokens/s) but writes roughly 10-15% more tokens per verdict,
+  so it nets only ~15-20% faster per call, and it occasionally runs
+  away on an ordinary alert (thousands of tokens, still generating
+  at the timeout) where the 3-bit quant finishes in 10-15 seconds.
+  Both quants take 30-45 seconds on genuinely hard alerts (SAM
+  registry changes, account management, domain-controller logons)
+  — the reason for the 45-second timeout. Recommendation: Q3 on a
+  24 GB card as primary; IQ2_XS on a fast 16 GB card is a sound
+  primary for a 16 GB-only deployment, a fallback card, or a second
+  round-robin endpoint, ideally with cloud fallback behind it to
+  catch the runaway calls.
+
+  Verdict text is longer than gemma4's: Qwen4 answers typically run
+  1,000-2,500 characters (up to ~3,200 on hard alerts), mostly
+  because MISSING INFO carries concrete commands. Adjust any
+  response-size alerting accordingly (see THINKING-CAPABLE MODELS).
+
+  llama-server launch commands (exact invocations used in
+  production validation):
+
+    24 GB — RTX 3090, Fedora, systemd ExecStart:
+
+      /opt/llama.cpp-qwen4/build/bin/llama-server \
+        -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL \
+        -ngl 999 \
+        -ot per_layer_token_embd=CPU \
+        -c 65536 \
+        --parallel 1 \
+        --host 0.0.0.0 \
+        --port 8080
+
+    16 GB — RTX 5080, Windows 11 (llama.cpp release build b13033,
+    CUDA 13.x binaries):
+
+      .\llama-server.exe `
+        -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XS `
+        -ngl 999 `
+        -ot per_layer_token_embd=CPU `
+        -c 16384 `
+        -np 1 `
+        --jinja `
+        --no-mmproj `
+        --host 0.0.0.0 `
+        --port 8080
+
+    The 16 GB command ran at -c 16384 to fit, and that was too
+    small: one 31,000-character prompt (a netstat-change alert)
+    filled the context and produced a parse failure. On 16 GB,
+    try -c 32768 with a quantized KV cache (-ctk q8_0 -ctv q8_0),
+    which roughly halves context memory; confirm it loads and fits
+    before relying on it (UNTESTED at the time of writing). Never
+    go below 32768 on 24 GB cards — the gemma guidance below on
+    context sizing applies here too.
+
+  Notes on the Qwen4-specific flags:
+    -hf repo:quant   Downloads the GGUF from Hugging Face on first
+                     start and caches it. Unsloth publishes the
+                     model in two parts; the second part (~10.7 GB,
+                     identical across quants) holds the per-layer
+                     token-embedding tensors.
+    -ot per_layer_token_embd=CPU
+                     Keeps those per-layer embedding tensors in
+                     system RAM instead of VRAM. This is what makes
+                     the model fit: VRAM holds the first part (e.g.
+                     ~12 GB for UD-IQ2_XS) plus context. Budget
+                     roughly 11 GB of free SYSTEM RAM on the LLM
+                     host for it. Setting -ngl or -ot disables
+                     llama.cpp's automatic fit, so size the quant
+                     and -c yourself.
+    --no-mmproj      -hf also downloads the vision projector if one
+                     is published. jrSOCtriage is text-only; skip
+                     it to save VRAM (required on 16 GB; optional
+                     on 24 GB — the reference 3090 runs without
+                     this flag).
+    --parallel 1     Same reasoning as the gemma section below:
+                     one slot, the full context per call, matching
+                     a pipeline that sends one call at a time to
+                     this endpoint.
+
+  For 16 GB planning: IQ2_XS was the largest 2-bit quant that fit
+  alongside context on a 16 GB card that also drives a Windows
+  desktop. A headless card may fit a larger 2-bit quant (IQ2_S or
+  IQ2_M) — check the part-1 file size on the Unsloth model page —
+  but those are untested for quality and speed.
+
+  WINDOWS: turn off the driver's VRAM spill. By default the NVIDIA
+  Windows driver silently spills VRAM into system RAM when a
+  model doesn't fit ("CUDA – Sysmem Fallback Policy"). The model
+  then loads and "works" at roughly a tenth of its speed — the
+  signature is 100% GPU utilization at very low power draw (~75 W
+  on an RTX 5080) and ~13 tokens/s generation, which times out
+  most calls. Set NVIDIA Control Panel → Manage 3D Settings →
+  CUDA – Sysmem Fallback Policy → "Prefer No Sysmem Fallback" so
+  an oversized configuration fails at load instead, then choose a
+  smaller quant or context.
+
+  Response handling is the same as for gemma below: use
+  /v1/chat/completions and the content → reasoning_content
+  fallback that the shipped llm_caller.py already implements.
+
+VALIDATED ALTERNATIVE (LOCAL) — lower triage quality, reliable:
   gemma4:26b (Q4_K_M) on RTX 3090 / 4090 / 5090 (24GB+ VRAM).
+  The original reference model, run in production from April
+  through early December 2026. Its verdicts are correct and
+  dependable, but its reasoning is shallower and its MISSING INFO
+  guidance thinner than Qwen4-35B-A3B's. A good choice if you
+  prefer Ollama, or need a model whose behaviour on your hardware
+  is already well characterized.
   Two local engines have been validated against this model with
   identical quality — pick either:
 
@@ -4258,9 +4494,11 @@ PRIMARY (LOCAL):
     generated against; Q4_K_L (from the same Bartowski source) has
     also been validated in production and performs effectively
     identically — roughly 0.2s/call slower, negligible in practice.
-    Either Q4_K_L or Q4_K_M is a good choice. Aggressive quantization
-    below this (Q4_0, Q3_K_M, or lower) breaks reasoning quality and
-    is not recommended.
+    Either Q4_K_L or Q4_K_M is a good choice. For gemma4:26b,
+    aggressive quantization below this (Q4_0, Q3_K_M, or lower)
+    breaks reasoning quality and is not recommended. This limit is
+    specific to gemma4 — Qwen4-35B-A3B's Unsloth dynamic quants hold
+    their reasoning quality at Q3 and even IQ2_XS (see above).
 
   Developer note (for operators forking jrSOCtriage): see
   "THINKING-CAPABLE MODELS — THE TOKEN-BUDGET TRAP" below for the
@@ -4310,6 +4548,37 @@ FALLBACK (CLOUD):
       jrSOCtriage's prompts and verdicts. Shares OpenAI's Tier 1
       ceilings (500 RPM, 200,000 TPM, auto-tiering upward).
 
+    - GPT-6 Luna (gpt-6-luna, OpenAI API)
+      Validated (December 2026). Ran as this lab's endpoint for a
+      full day (~1,800 calls) with 1 call over 30 seconds (~0.06%,
+      similar to Qwen4 Q3 on the RTX 3090), producing clean,
+      correctly-formatted verdicts. OpenAI list price at the time of
+      writing: $0.10 per 1M input tokens and $0.50 per 1M output
+      tokens (released September 2026) — below GPT-4o mini's
+      $0.15 / $0.60. Measured cost on this project's prompts is
+      nevertheless ~$0.000814 per uncached call, about 16% MORE
+      than GPT-4o mini's ~$0.0007: a lower list price does not
+      guarantee a lower per-call bill, so plan from measured
+      per-call cost. Cached input is billed at a tenth of the input
+      rate, so calls that reuse a cached prompt prefix cost less
+      than the uncached figure. 1M+ token context.
+      Latency: routine calls run in the same ~2-second range as
+      GPT-4o mini, but harder alerts have a much longer tail and can
+      occasionally exceed 30 seconds (1 in ~1,800 in this project's
+      testing) — so give this endpoint a timeout above 30s
+      and measure its distribution on your own traffic (see SETTING
+      THE PER-ENDPOINT CALL TIMEOUT). Observed
+      behaviour: somewhat more NOTE-prone than the other models
+      here — it flags more "worth fixing eventually" items — so
+      expect a slightly larger NOTE queue. As the fallback behind a
+      local model, the choice between Luna and GPT-4o mini depends
+      on what you prioritize: Luna for triage quality, GPT-4o mini
+      for responsiveness (~2s even on hard alerts). For high-volume
+      cloud-primary deployments GPT-4o mini remains the preferred
+      endpoint (cheaper per call and far more consistent latency).
+      Check the pricing page before relying on these figures; cloud
+      prices change.
+
     - Gemini 3 Flash Preview (gemini-3-flash-preview, Gemini API)
       Validated. Currently the most reliable Gemini option in
       the validated set. Tier 1 RPM ceiling: ~150 (observed in
@@ -4346,15 +4615,23 @@ FALLBACK (CLOUD):
       to nano to save further; the cost saving is small and the
       triage quality is not acceptable.
 
-  All five "recommended" cloud models (Haiku 4.5, GPT-4.1 mini,
-  GPT-4o mini, Gemini 3 Flash Preview, GPT-4o) produce triage
-  quality consistent with what the project needs. Pick whichever
-  your team already has API access to or whichever pricing structure
-  you prefer; GPT-4o mini is the recommended default on cost. Cost
+  All six "recommended" cloud models (Haiku 4.5, GPT-4.1 mini,
+  GPT-4o mini, GPT-6 Luna, Gemini 3 Flash Preview, GPT-4o) produce
+  triage quality consistent with what the project needs. Pick
+  whichever your team already has API access to or whichever pricing
+  structure you prefer. GPT-4o mini is the recommended default, and
+  the preferred endpoint for high-volume production: lowest measured
+  per-call cost and consistent ~2s latency. GPT-6 Luna is the newer
+  option and a good fallback behind a local model when quality
+  matters more than responsiveness — slightly more expensive per
+  call; routine calls are ~2s like 4o mini, but harder alerts have
+  a much longer tail (rarely over 30s — 1 in ~1,800 calls tested). Older low-cost models get retired over time; if GPT-4o mini
+  is deprecated, GPT-6 Luna is the validated replacement. Cost
   figures elsewhere in this section are anchored to GPT-4.1-mini
   (measured $0.0023/call) with GPT-4o mini as the cheaper validated
-  option (~$0.0007/call); other models will land in similar
-  territory but check your specific provider's pricing.
+  option (~$0.0007/call) and GPT-6 Luna close behind (~$0.000814/
+  uncached call); other models will land in similar territory but
+  check your specific provider's pricing.
 
 NOT RECOMMENDED:
 
@@ -4363,7 +4640,8 @@ NOT RECOMMENDED:
     "looks normal" reasoning regardless of alert content.
 
   - gemma4:26b at Q4_0, Q3_K_M, or lower. Heavy hallucination,
-    escalates routine activity as suspicious.
+    escalates routine activity as suspicious. (gemma4-specific —
+    Qwen4-35B-A3B's Unsloth quants are validated at Q3 and IQ2_XS.)
 
   - OpenAI nano models (any *-nano tier, e.g. gpt-4.1-nano). No
     OpenAI nano model produced output of high enough quality for
@@ -4595,12 +4873,17 @@ has been running long enough to have data:
 
   Endpoint                Mean    Range observed     Calls/min/worker
   ----------------------- ------- ------------------ ----------------
+  Qwen4-35B-A3B UD-Q3_K_XL
+    llama.cpp, RTX 3090   8.0s    p99 18.5s, max 45s ~7.5
+  Qwen4-35B-A3B UD-IQ2_XS
+    llama.cpp, RTX 5080   6.6s    p99 15.1s, max 45s ~9
   gemma4:26b via ollama   15.0s   7 - 60s            ~4
   gemma4:26b via llamacpp 11.4s   7 - 21s            ~5.5
   Claude Haiku 4.5        ~4.5s   not range-tracked  ~13
   GPT-4.1 mini            ~2.1s   1.5 - 3.7s         ~19
   GPT-4o mini             ~2.2s   1.4 - 11.6s        ~19
   Gemini 3 Flash Prev     measure your own           similar to gpt-4.1-mini in observed traffic
+  GPT-6 Luna              ~2s routine; long tail on hard alerts (1 of ~1,800 >30s)
 
   GPT-4.1 mini and GPT-4o mini are the SAME SPEED at the median
   (~2.1-2.2s), confirmed head-to-head in clean current samples
@@ -4620,8 +4903,15 @@ has been running long enough to have data:
   own endpoint over a representative window rather than trusting
   any single quoted figure.
 
-The ollama and llama.cpp numbers above are apples-to-apples on the
-same model, same quantization, same prompts, same GPU. llama.cpp
+The two Qwen4 rows come from a 25-hour round-robin run (n=1,298 and
+n=1,294) in which both cards received the identical alert stream at
+a 45-second timeout; "max 45s" means the slowest calls hit that
+timeout. Medians were 7.4s (3090) and 5.9s (5080). Most calls finish
+well under 15 seconds; the tail is a small number of genuinely hard
+alerts (see SETTING THE PER-ENDPOINT CALL TIMEOUT).
+
+The gemma4 ollama and llama.cpp numbers below are apples-to-apples on
+the same model, same quantization, same prompts, same GPU. llama.cpp
 runs the same gemma4:26b Q4_K_M weights faster across every
 percentile observed. Both produce identical-quality triage.
 
@@ -4660,9 +4950,9 @@ before it is reaped; too tight and you cut loose calls that would
 have finished fine. The right value is a TRADEOFF you tune to your
 own situation. There is no single correct number.
 
-Set it PER ENDPOINT. A local endpoint (gemma4 on your GPU) and a
-cloud endpoint (GPT-4o mini) have very different latency
-distributions — the local one runs ~10-15s typical, the cloud one
+Set it PER ENDPOINT. A local endpoint (Qwen4 or gemma4 on your GPU)
+and a cloud endpoint (GPT-4o mini) have very different latency
+distributions — the local one runs ~6-15s typical, the cloud one
 ~2s typical — so each endpoint's timeout should be set against THAT
 endpoint's own measured latency, not a shared number.
 
@@ -4742,7 +5032,37 @@ fallback, and prefer p99 + 10s — with nothing to catch a timeout,
 erring loose only costs a little pipeline wait, while erring tight
 throws away real verdicts.
 
-WORKED EXAMPLE (this project's local gemma4 endpoint): a 12-hour
+THINKING MODELS HAVE A HARD-ALERT TAIL — CHECK WHAT YOU WOULD CUT.
+The p99 rule assumes the slowest 1% of calls are noise. For a
+reasoning model like Qwen4-35B-A3B that is not true: the slowest
+calls are the alerts that deserve the most thought (SAM registry
+changes, account creation, domain-controller logons), and they take
+30-45 seconds on both the 3-bit and the 2-bit quant. Before you
+settle on a number, look at WHICH alerts sit in the tail (grep the
+journal for "responded in [3-9][0-9]\." and read the rule IDs). If
+they are the high-value ones, set the timeout above them, even if
+that is well past p99 + 10s.
+
+WORKED EXAMPLE (this project's current Qwen4-35B-A3B endpoint,
+RTX 3090, UD-Q3_K_XL): p99 measured 18.5s, so the p99 + 10s rule
+says ~30s. But the 25-hour round-robin run showed 4 calls in ~1,300
+(0.31%) that would have failed at 30s on each card, and those were
+the hard alerts above — one took 42.7s. This deployment therefore
+runs its local endpoints at 45 seconds: the 3090 lost 1 verdict in
+1,298 calls (0.08%) at that setting. The 45s value is set in each
+endpoint's TIMEOUT (SECONDS) field; no code change is involved.
+llama-server cancels the request when jrSOCtriage gives up on it
+(the server log shows "stop: cancel task"), so a timed-out call
+does not keep the GPU busy and back up the calls behind it.
+
+Note what the timeout clock covers: jrSOCtriage starts timing a call
+after it acquires the endpoint's MAX CONCURRENT slot, so time an
+alert spends waiting for a free slot inside jrSOCtriage does not
+count. Time spent queued INSIDE the LLM server does count — another
+reason to keep llama-server at --parallel 1 and MAX CONCURRENT 1
+per endpoint, so the two match.
+
+EARLIER WORKED EXAMPLE (this project's local gemma4 endpoint): a 12-hour
 run measured p99 ≈ 20.5s, so p99 + 10s ≈ 30s — which is where this
 deployment runs its local endpoint's timeout. The fallback (GPT-4o
 mini) is cheap (~$0.0007/call, so tightening would cost about a
@@ -4782,8 +5102,9 @@ gemma4:26b endpoint in either mode. Escalate-everything mode is the
 deliberately-atypical configuration this project's home lab runs
 for development visibility; level-6-plus-filters mode is what most
 real deployments will use. With llama.cpp instead of ollama, T drops
-to ~11s — same one-worker conclusion in both modes, with more burst
-headroom inside that single worker.
+to ~11s, and with the current Qwen4-35B-A3B on llama.cpp T is ~8s —
+same one-worker conclusion in both modes, with more burst headroom
+inside that single worker.
 
 WORKED EXAMPLE - SMALL SMB (100-endpoint office):
 
@@ -4861,6 +5182,8 @@ Two real measurements ground everything below:
   - The recent gpt-4o-mini capacity run: level-6 mode at a ~29.8M/day
     pace billed about $8 for the hour (~11,100 LLM calls), on
     gpt-4o-mini's ~$0.0007/call rate.
+  - GPT-6 Luna (December 2026): ~$0.000814 per uncached call on the
+    same full-fat prompts, about 1.16x gpt-4o-mini.
 
 gpt-4o-mini delivers comparable triage quality at roughly a third of
 GPT-4.1-mini's per-call cost, so it is the cost-sensible default and
@@ -4878,12 +5201,15 @@ through. The table shows a range per volume — the low (cheaper) end
 assumes a well-tuned ~1:150 raw-to-LLM survival ratio, the high end a
 looser ~1:100.
 
-  | Raw alerts/day | LLM calls/day  | Cost/year (gpt-4o-mini) |
-  |----------------|----------------|-------------------------|
-  | 300,000        | 2,000-3,000    | ~$510-$770              |
-  | 600,000        | 4,000-6,000    | ~$1,020-$1,530          |
-  | 900,000        | 6,000-9,000    | ~$1,530-$2,300          |
-  | 3,000,000      | 20,000-30,000  | ~$5,110-$7,670          |
+  | Raw alerts/day | LLM calls/day  | Cost/year (gpt-4o-mini) | Cost/year (gpt-6-luna) |
+  |----------------|----------------|-------------------------|------------------------|
+  | 300,000        | 2,000-3,000    | ~$510-$770              | ~$590-$890             |
+  | 600,000        | 4,000-6,000    | ~$1,020-$1,530          | ~$1,190-$1,780         |
+  | 900,000        | 6,000-9,000    | ~$1,530-$2,300          | ~$1,780-$2,670         |
+  | 3,000,000      | 20,000-30,000  | ~$5,110-$7,670          | ~$5,940-$8,910         |
+
+  (GPT-6 Luna column uses the uncached per-call figure; prompt
+  caching lowers it.)
 
 A deployment at ~900k raw/day — roughly the original design-target
 volume — lands around $1,530-$2,300 per year depending on filter and
@@ -4895,49 +5221,57 @@ roughly 10x — escalate-everything sends about ten times as many alerts
 to the LLM (no level-6 or rules filtering), so a 900k-raw deployment
 that costs ~$2,300/year filtered on 4o-mini would cost roughly
 ~$23,000/year run as escalate-everything on the same model. On a local
-model the ~10x lands as hardware rather than a per-call bill, and the
-cost comes out roughly even either way (see the local-vs-cloud
-discussion below).
+model the ~10x lands as hardware rather than a per-call bill (see the
+local-vs-cloud discussion below for how to compare the two).
 
 A caveat on all cloud figures: they assume current gpt-4o-mini pricing
-(~$0.0007/call as measured). Cloud pricing and model availability are
+(~$0.0007/call as measured) and GPT-6 Luna pricing (~$0.000814/
+uncached call as measured). Cloud pricing and model availability are
 outside your control — providers deprecate older low-cost models over
 time, and their replacements typically cost more. Treat this table as
 a current-pricing snapshot, not a fixed rate you can bank on for years.
 
 
-LOCAL vs CLOUD — a cost wash, decided on other grounds
--------------------------------------------------------
+LOCAL vs CLOUD — work out the cost, then decide on other grounds
+-----------------------------------------------------------------
 
-At realistic level-6-plus-filters volumes on gpt-4o-mini, the pure
-cost comparison between cloud and local is roughly a wash. Worked at
-900k raw/day (~9,000 LLM calls/day at the looser 1:100 ratio), cloud
-runs about $2,300/year. A modest local GPU rig serving that same
-level-6 volume costs a few thousand dollars up front plus a few
-hundred a year in electricity — so the payback against ~$2,300/year of
-avoided cloud cost lands on the order of several years, close to how
-long you can expect a consumer GPU to last under sustained inference
-load. (This project's RTX 3090 is five years old and still in
-continuous production, but that is not something to count on — many
-cards would not be.) The break-even roughly races the hardware's own
-lifespan, which means at level-6 volumes you should not buy local
-hardware to save money: on cost alone it is close to even either way.
+This document does not quote GPU prices. They have been too
+volatile to stay true: card prices have moved as much as ~20% in a
+single week, and at the time of writing a USED RTX 3090 sells for
+more than its original launch price. Any payback figure built on a
+card price would be wrong within weeks. Work the comparison out from
+your own numbers on the week you buy:
 
-The cost wash holds at escalate-everything volume too. Escalate-
-everything is ~10x the LLM volume, but that 10x lands on both sides —
-~10x the cloud bill (on the order of ~$23,000/year at 900k raw instead
-of ~$2,300) and ~10x the local inference hardware to serve it — so the
-two still come out roughly even on cost, the same as level-6. (Scaling
-both the cloud bill and the required hardware by the same factor
-preserves the payback ratio; volume cancels. What lengthened the
-payback versus older estimates in this project is the move to
-gpt-4o-mini's cheaper rate, which shrinks the annual cloud cost the
-local hardware is measured against — not the escalation mode. Exact
-worker and GPU counts for a given volume belong in PROVISIONING ABOVE
-THE MINIMUM, not here; this section sizes dollars, not workers.)
+  Cloud cost per year  = LLM calls/day × measured cost per call × 365
+                         (table above; e.g. ~9,000 calls/day at 900k
+                         raw is ~$2,300/year on gpt-4o-mini)
+  Local cost           = the card's price that week
+                         + electricity (this lab measured ~1.1 Wh per
+                         triage on the RTX 3090, including the time the
+                         model sits loaded between calls; multiply by
+                         calls/day and your rate)
+  Payback (years)      = card price ÷ (cloud cost per year
+                                       − local electricity per year)
 
-Because cost is close to even either way, the local-vs-cloud decision
-comes down to two non-cost factors — and both favor local:
+Compare the payback against how long you expect the card to last
+under sustained inference. (This project's RTX 3090 is five years old
+and still in continuous production, but that is not something to
+count on — many cards would not be.) When the payback is close to the
+card's expected life — which is where this project's numbers have
+historically landed at level-6 volumes on gpt-4o-mini — buying local
+hardware to save money is not a strong reason on its own.
+
+Escalate-everything does not change that ratio much: it is ~10x the
+LLM volume, and that 10x lands on both sides — ~10x the cloud bill
+(on the order of ~$23,000/year at 900k raw instead of ~$2,300) and
+~10x the local inference capacity to serve it — so volume largely
+cancels in the payback. (What moves the payback is the cloud rate
+the local hardware is measured against, and the hardware price.
+Exact worker and GPU counts for a given volume belong in PROVISIONING
+ABOVE THE MINIMUM, not here; this section sizes dollars, not workers.)
+
+When cost is close to even, the local-vs-cloud decision comes down
+to two non-cost factors — and both favor local:
 
   1. Information security and data residency. A local model keeps your
      alert content, host details, network evidence, and enrichment
@@ -4963,9 +5297,9 @@ below-threshold adversaries — and hard to justify for typical SMB IT
 threat models (commodity malware, opportunistic ransomware,
 phishing-driven compromise), where filtered mode catches what matters.
 
-The clean rule of thumb: cost is roughly even between local and cloud
-at any volume and in either mode, so decide local-vs-cloud on data
-security and pricing independence, not on a payback calculation; and
+The clean rule of thumb: run the payback with your own card price
+and call volume, and unless it is clearly short, decide local-vs-cloud
+on data security and pricing independence rather than on cost; and
 decide level-6-vs-escalate-everything on coverage and threat model,
 since that choice costs ~10x either way. If you find yourself sizing
 for escalate-everything without a threat-model reason, the better
@@ -5202,7 +5536,14 @@ The validated models above are the ceiling of useful capability for
 this pipeline, not the floor of acceptable. Frontier-tier models
 (Claude Opus, GPT-5, Gemini 3 Pro, etc.) cost 10-30x more per call
 and produce verdicts that are not meaningfully different from what
-gemma4:26b or Claude Haiku produce on the same prompts.
+Qwen4-35B-A3B, gemma4:26b or Claude Haiku produce on the same prompts.
+
+What DOES move quality, model-wise, is generation rather than tier:
+moving from gemma4:26b to Qwen4-35B-A3B — a newer model in a similar
+VRAM footprint, at no extra running cost — gave a visible jump in how
+well verdicts read Windows event semantics and how specific their
+MISSING INFO commands are. Re-evaluate when a new mid-size open model
+lands; don't pay frontier prices hoping for the same effect.
 
 The job this pipeline asks the LLM to do is bounded: read the
 structured enrichment block, read the host inventory notes, read the
@@ -5228,7 +5569,7 @@ What actually moves verdict quality:
   - More signal in the prompt (Zeek flows, baseline data, ntopng)
 
 A frontier-tier LLM with a sparse hosts.json will produce worse
-verdicts than gemma4:26b with a well-curated hosts.json. The leverage
+verdicts than a validated local model with a well-curated hosts.json. The leverage
 is in the context, not the model size.
 
 Cost example for a home lab (anchored to measured GPT-4.1-mini
@@ -5263,8 +5604,8 @@ WHERE FRONTIER LLMs DO HELP: WRITING THE CONTEXT
 The previous section argues against frontier-tier LLMs for the
 runtime triage path. That argument is specific to the per-alert
 triage workload — bounded reading-and-synthesizing of well-prepared
-context, where Haiku-tier and gemma4:26b perform indistinguishably
-from Opus-tier.
+context, where Haiku-tier and validated local models perform
+indistinguishably from Opus-tier.
 
 There is a different jrSOCtriage workload where frontier-tier
 models are genuinely useful: writing the host inventory notes,
@@ -5324,6 +5665,8 @@ triage to produce misleading verdicts:
     suspicious. Quantizing this model aggressively enough to fit a
     smaller GPU degrades reasoning quality past the point of being
     useful. Note: Q4-class quantization itself is fine — see below.
+    This is a gemma4 result; Qwen4-35B-A3B's Unsloth dynamic quants
+    remain useful at Q3 and IQ2_XS (see TESTED AND RECOMMENDED).
 
 The common pattern: smaller models, and even larger models heavily
 quantized to fit on consumer hardware, produce confident-sounding
@@ -5331,15 +5674,19 @@ wrong answers. Confident wrong answers are worse than no triage at
 all — they consume analyst attention without earning it, and they
 erode trust in the pipeline's verdicts as a whole.
 
-DO NOT run jrSOCtriage with a model that fits comfortably on a 16GB
-GPU. The validated path is gemma4:26b at Q4-class quantization
-(Q4_K_M and Q4_K_L both run in this project's production with
-effectively identical results — Q4_K_L is roughly 0.2s/call slower,
-negligible) on 24GB+ VRAM, or a capable cloud LLM (Claude Haiku
-validated, others likely fine but unvalidated). The quantization
-warning above is about going *below* Q4-class to squeeze onto
-smaller hardware, not about Q4 itself — Q4_K_M/Q4_K_L on a 24GB
-card is the reference configuration.
+DO NOT run jrSOCtriage with a small model just because it fits
+comfortably on a 16GB GPU. The validated local paths are:
+Qwen4-35B-A3B (UD-Q3_K_XL on 24GB+ VRAM; UD-IQ2_XS on a fast 16GB
+card), or gemma4:26b at Q4-class quantization (Q4_K_M and Q4_K_L
+both run in this project's production with effectively identical
+results — Q4_K_L is roughly 0.2s/call slower, negligible) on 24GB+
+VRAM, or a validated cloud LLM. The 16GB Qwen4 option works because
+it is a large model squeezed with a carefully-built quant and its
+embedding tensors moved to system RAM — not because a 16GB-sized
+model is good enough. How low a model can be quantized is
+model-specific: gemma4 breaks below Q4, Qwen4's dynamic quants held
+up at IQ2_XS in production. Validate any other model/quant
+combination on your own alerts before trusting its verdicts.
 
 ------------------------------------------------------------
 UNTESTED
@@ -5365,13 +5712,34 @@ RECOMMENDED CONFIGURATIONS
 PRODUCTION (RECOMMENDED): Local primary + cloud fallback.
 
   Strategy: fallback
-  Endpoint 1: gemma4:26b on local 24GB+ GPU, priority 1
-  Endpoint 2: any validated cloud model (claude-haiku-4-5-20251001,
-              gpt-4.1-mini, gemini-3-flash-preview, etc.), priority 2,
-              anonymize: true
+  Endpoint 1: Qwen4-35B-A3B on llama.cpp, local GPU, priority 1
+              (UD-Q3_K_XL on 24GB; UD-IQ2_XS on a fast 16GB card),
+              timeout 45s, max concurrent 1
+  Endpoint 2: any validated cloud model, priority 2,
+              anonymize: true. Choose by priority:
+                responsiveness → gpt-4o-mini (consistent ~2s)
+                quality        → gpt-6-luna (~2s routine, long
+                                  tail on hard alerts; timeout
+                                  above 30s)
+              Others (claude-haiku-4-5-20251001, gpt-4.1-mini,
+              gemini-3-flash-preview, etc.) also work.
 
-  Local engine choice is a real tradeoff. Pick based on operational
-  priorities:
+  With Qwen4 on an RTX 3090 at a 45s timeout, the cloud endpoint
+  catches roughly 1-2 alerts per day at this lab's ~2,400 calls/day
+  (more on the 16GB IQ2_XS quant, ~3-4/day, because of its
+  occasional runaway). At GPT-4o mini or GPT-6 Luna prices that is
+  around a dollar a year or less.
+
+  Two local endpoints (two GPUs): use strategy round_robin with one
+  endpoint per llama-server, each at max concurrent 1, and the cloud
+  model as a lower-priority endpoint behind them. Round robin
+  alternates calls between the GPUs and fails over to the other
+  endpoints when a call fails, so the cards share load and cover
+  for each other. This project ran an RTX 3090 (Q3) and an RTX 5080
+  (IQ2_XS) this way for a full day with near-zero queueing.
+
+  If you run gemma4:26b instead, local engine choice is a real
+  tradeoff. Pick based on operational priorities:
 
   Option A — Ollama (recommended for most operators):
     Easier setup and operation. Gentler GPU stress profile —
@@ -5434,9 +5802,16 @@ QUICK START / NO LOCAL GPU: Cloud as primary, no local LLM.
 PRIVACY-SENSITIVE: Local primary only, no cloud fallback.
 
   Strategy: single-endpoint or fallback (with no cloud endpoint)
-  Endpoint 1: gemma4:26b on local 24GB+ GPU
+  Endpoint 1: Qwen4-35B-A3B on llama.cpp (or gemma4:26b) on a
+              local GPU
 
-  Expected behavior depends on local engine:
+  Qwen4-35B-A3B UD-Q3_K_XL on an RTX 3090 at a 45s timeout: 1 FAILED
+  in 1,298 calls (0.08%) over 25 hours in this project's test — about
+  1-2 per day at ~2,400 calls/day. A second local GPU in round robin
+  gives the pipeline a place to retry a failed call without any data
+  leaving the network.
+
+  For gemma4:26b, expected behavior depends on local engine:
 
     Ollama: 1-2 VERDICT: FAILED records per day at this lab's
     ~2,400 LLM calls/day rate in escalate-everything mode, or
@@ -5463,16 +5838,17 @@ local models.
   endpoint. Running phi-4 14B or a heavily-quantized sub-Q4 model as
   a secondary endpoint on the expectation that its verdicts will be
   useful is misleading yourself. (Note this is not a knock on
-  quantization per se — gemma4:26b at Q4_K_M/Q4_K_L is the validated
-  primary; the caution is about weak or aggressively-shrunk models,
-  not Q4-class quants of a capable model.) If you want coverage for
+  quantization per se — gemma4:26b at Q4_K_M/Q4_K_L and Qwen4-35B-A3B
+  at UD-Q3_K_XL/UD-IQ2_XS are validated; the caution is about weak
+  or unvalidated aggressively-shrunk models.) If you want coverage for
   the hard-alert tail your primary can't handle, use cloud fallback
   as the specialist endpoint (~$1/year for the rare escalations on
   GPT-4.1-mini at measured rate). If you want load balancing, use
   round-robin
-  between two GPUs running the same validated model — but each
-  GPU has to actually be capable of running gemma4:26b at Q4-class
-  quantization (i.e. 24GB+ VRAM).
+  between two GPUs running validated models — each GPU has to run
+  a validated model/quant combination (for example Qwen4 UD-Q3_K_XL
+  on a 24GB card and Qwen4 UD-IQ2_XS on a fast 16GB card, as this
+  project tested; see "Two local endpoints" under PRODUCTION above).
 
 ------------------------------------------------------------
 WHY THIS MATTERS
@@ -5558,12 +5934,36 @@ Failure mode 2 — mid-reasoning truncation:
   conclude all is well — the wrong verdicts are concentrated on
   the alerts a human analyst would have spent the most time on.
 
+Failure mode 3 — context-window overflow (llama.cpp):
+  llama-server's -c sets the context window: prompt AND generated
+  tokens must fit inside it. If a very large prompt leaves too
+  little room, generation stops when the context fills, usually
+  mid-reasoning — the same outcome as mode 2, but caused by -c, not
+  max_tokens. Observed in this project on Qwen4 at -c 16384 with a
+  31,000-character prompt: the journal showed "content empty; using
+  reasoning_content" then "LLM parse error - no VERDICT found", and
+  the alert was recorded FAILED. Keep -c at 32768 or more (65536 on
+  24GB cards), and treat an unusually large prompt as a signal to
+  check what is inflating it.
+
 Both modes produce wrong verdicts that look superficially valid.
-The diagnostic signal is response size: clean verdicts in this
-pipeline are typically 400-800 characters. Leaked-reasoning
-responses are 5,000-40,000 characters. A spike in response sizes
-above 1,500 characters is the leading indicator that token-
-budget truncation is happening.
+The diagnostic signal is response size. What a clean verdict looks
+like is model-specific: gemma4:26b verdicts are typically 400-800
+characters; Qwen4-35B-A3B verdicts typically run 1,000-2,500
+characters (up to ~3,200 on hard alerts) because its MISSING INFO
+section carries concrete commands. Leaked-reasoning responses are
+5,000-40,000 characters. Learn your model's normal range from a
+day of clean output, then treat a spike well above it (for gemma4,
+above 1,500 characters; for Qwen4, above ~4,000) as the leading
+indicator that token-budget truncation is happening.
+
+A related pattern that is NOT a token-budget bug: a heavily
+quantized model can occasionally "run away" — keep reasoning for
+thousands of tokens on an ordinary alert until the wall-clock
+timeout cuts it off. Observed on Qwen4 UD-IQ2_XS (2-bit) only,
+never on UD-Q3_K_XL for the same prompts. The result is a timeout,
+not a malformed verdict, and cloud fallback (or a second endpoint)
+catches it.
 
 A secondary diagnostic signal is latency clustering at the
 truncation boundary. If your model's `num_predict` or
@@ -5619,9 +6019,10 @@ For new engine adapters (future releases):
 
     3. Test against a representative production prompt at the
        upper end of expected size. Check response sizes in the
-       resulting verdicts — if any are above 1,500 characters,
-       the token budget is interacting badly with the model's
-       reasoning. Investigate before shipping.
+       resulting verdicts — if any are far above the model's
+       normal range (see above), the token budget or context
+       window is interacting badly with the model's reasoning.
+       Investigate before shipping.
 
     4. Document the engine-specific choice in llm_caller.py with
        a comment referencing this section, so future maintainers
@@ -5675,8 +6076,17 @@ llm.enabled
 
 llm.strategy
   → "round_robin" — distribute calls across enabled endpoints evenly.
+  →                 If a call fails (timeout, connection or HTTP
+  →                 error), it is retried on the other enabled
+  →                 endpoints, so round robin also gives failover.
   → "fallback"    — use endpoints in priority order, only fall back
   →                 on failure.
+  → In both strategies a response that arrives but contains no
+  → parseable VERDICT is recorded as FAILED and is NOT retried on
+  → another endpoint in the current release.
+  → For two or more local GPUs, give each llama-server its own
+  → endpoint entry (its own name and URL) so the journal and the
+  → gl2_llm_endpoint field in Graylog show which card answered.
 
 llm.endpoints[].name
   → Display name for this endpoint. Shown in logs and Graylog fields.
@@ -5699,16 +6109,24 @@ llm.endpoints[].model
   → behavior doesn't shift under you when Anthropic ships an update.
   →
   → Ollama:     "gemma4:26b"
+  → llama.cpp:  llama-server answers with whatever model it was
+  →             started with; this field is a label for your logs.
+  →             Use the model and quant, e.g.
+  →             "Qwen4-35B-A3B-UD-Q3_K_XL"
   → Gemini:     "gemini-2.5-flash"
   →             "gemini-3-flash-preview"  (preview tier, less stable)
   → OpenAI:     "gpt-4o"
+  →             "gpt-4o-mini"
   →             "gpt-4.1-mini"
+  →             "gpt-6-luna"
   → Anthropic:  "claude-haiku-4-5-20251001"  (recommended pinned)
   →             "claude-haiku-4-5"           (alias, auto-updates)
   →             "claude-sonnet-4-5"          (also dated form available)
 
 llm.endpoints[].url
   → For Ollama/llama.cpp: base URL e.g. http://192.168.30.30:11434
+  → (Ollama's default port) or http://192.168.30.30:8080 (the
+  → --port used in the llama-server commands in this file).
   → Not used for cloud endpoints (gemini/openai/anthropic).
 
 llm.endpoints[].api_key
@@ -5721,11 +6139,20 @@ llm.endpoints[].priority
 
 llm.endpoints[].timeout_seconds
   → How long to wait for a response before failing over. Default: 60.
-  → Increase for large local models. Cloud endpoints rarely need >30s.
+  → Shown as TIMEOUT (SECONDS) in the interface. Reference values:
+  → 45 for Qwen4-35B-A3B on llama.cpp, 30 for gemma4:26b. Most cloud
+  → endpoints rarely need >30s; GPT-6 Luna is an exception (routine
+  → calls ~2s, but a hard alert can occasionally exceed 30s), so set
+  → it higher. See SETTING THE PER-ENDPOINT CALL
+  → TIMEOUT for how to pick a value from your own latency data.
+  → The clock starts once the call has a MAX CONCURRENT slot, so
+  → waiting for a slot inside jrSOCtriage does not count; time
+  → queued inside the LLM server does.
 
 llm.endpoints[].max_concurrent
   → Max simultaneous calls to this endpoint.
-  → Set to 1 for local Ollama (GPU can only run one at a time).
+  → Set to 1 for local Ollama and llama.cpp (GPU can only run one at
+  → a time; match llama-server's --parallel 1).
   → Set to 3-4 for cloud endpoints.
 
 llm.endpoints[].anonymize
@@ -5855,7 +6282,15 @@ prompt_customization.triage_guidance
 
 prompt_customization.network_notes
   → List of strings appended to the network context block.
-  → Use for notes about specific subnets or routing behavior.
+  → Use for notes about specific subnets or routing behavior, or
+  → about addresses the model keeps asking about (for example a
+  → DNS sinkhole IP, or which ports a collector host listens on).
+  → Each list item is rendered as its own line with "- " added in
+  → front, so write ONE note per item and do NOT start the text
+  → with a dash (a leading dash renders as "- - ...").
+  → Subnet-to-name mapping (which CIDR is which VLAN) does not go
+  → here; it lives in the "networks" section of hosts.json, which
+  → the prompt renders as NETWORK CONTEXT.
 
 prompt_customization.strip_redundant_fields
   → true / false. Default: true.
@@ -5882,6 +6317,17 @@ prompt_customization.strip_redundant_fields
     - data.* (the actual event payload — the most critical block)
     - location (log source: EventChannel / journald / suricata)
     - full_log, predecoder (when present — carry detail not in data.*)
+
+  Large duplicate fields: with stripping on, previous_log (a copy of
+  previous_output) is dropped, and when previous_output and full_log
+  are both large — the netstat-change alerts (Wazuh rule 533) carry
+  the same listening-ports table in all three fields — they are
+  replaced by a line-level CHANGE SUMMARY (lines added/removed) plus
+  a truncated full_log. With stripping OFF, those alerts carry the
+  full table three times; prompts above 30,000 characters have been
+  observed, enough to overflow a 16K llama.cpp context window (see
+  THINKING-CAPABLE MODELS, failure mode 3). If you turn stripping
+  off, size -c generously.
 
   Only the alert that goes to the LLM is abridged. The full alert
   still ships to Graylog via the GELF shipper unchanged, and is still
