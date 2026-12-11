@@ -4,6 +4,22 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.1.9.1] — 2026-12-10
+
+### Changed
+
+- **MISSING INFO commands are now bracketed and cut-and-paste ready.** Local
+  models such as Qwen4-35B-A3B tended to put comments in the middle of the
+  commands they suggested and to wrap commands in single quotes that are hard
+  to see, so a command often could not be pasted and run as written. The
+  built-in triage guidance now tells the model to put each complete command
+  inside square brackets, with no single-quote wrapping and no `#` comments or
+  notes inside the command, and to write any explanation outside the
+  brackets. This is a prompt-text change only; no configuration change is
+  needed. Restart the pipeline after updating for it to take effect.
+
+---
+
 ## [1.1.9] — 2026-12-08
 
 ### Fixed

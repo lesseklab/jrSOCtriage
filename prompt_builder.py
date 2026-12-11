@@ -1029,6 +1029,13 @@ _BASELINE_TRIAGE_GUIDANCE = [
     "specific commands that fit the context. Generic guidance like "
     "'check the logs' is less useful than concrete invocations the "
     "analyst can paste and run.",
+
+    "In MISSING INFO, write every command complete and cut-and-paste "
+    "ready, inside square brackets: [command]. Do not wrap commands in "
+    "single quotes. Do not put comments or explanations inside a "
+    "command — no # comments and no notes between its parts. Write any "
+    "aside about a command outside the brackets, before or after it. "
+    "Everything inside the brackets must run exactly as written.",
 ]
 
 # Fields removed from the raw alert before it goes into the prompt's
