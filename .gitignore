@@ -23,5 +23,6 @@
 /jrsoc.db-*
 /jrsoc.log
 /.ingest_position*
+/.burst_state.json
 
 __pycache__/

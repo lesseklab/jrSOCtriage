@@ -69,26 +69,19 @@ except ModuleNotFoundError:
 # short-TTL result cache keyed on a 10-second window bucket fixes the
 # redundancy (clone alerts from one source host issue near-identical
 # queries shifted by ~1s — same trick as zeek_fetch's cache).
+#
+# v1.2 (2026-12-15): the Session now comes from http_session, which every
+# pipeline HTTP client shares. The pool was a hard-coded 64 — a guess
+# from before burst existed; it is now max_workers + burst capacity, so a
+# worker never finds it full. See http_session.py.
 # ---------------------------------------------------------------------------
 import threading as _threading
 from collections import OrderedDict
-from requests.adapters import HTTPAdapter as _HTTPAdapter
-
-_session = None
-_session_lock = _threading.Lock()
+import http_session
 
 def _get_session():
-    """Lazily build the shared session (thread-safe, built once)."""
-    global _session
-    if _session is None:
-        with _session_lock:
-            if _session is None:
-                s = requests.Session()
-                adapter = _HTTPAdapter(pool_connections=4, pool_maxsize=64)
-                s.mount("http://", adapter)
-                s.mount("https://", adapter)
-                _session = s
-    return _session
+    """The shared Graylog Session (built once by http_session)."""
+    return http_session.get_session("graylog")
 
 _gl_cache = OrderedDict()
 _gl_cache_lock = _threading.Lock()

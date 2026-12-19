@@ -13,6 +13,19 @@ import subprocess
 from pathlib import Path
 
 import requests
+import http_session
+
+
+def _http():
+    """
+    The shared enrichment Session (v1.2, 2026-12-15): one keep-alive pool
+    per source host (VirusTotal, OTX, GreyNoise, AbuseIPDB, EPSS, KEV,
+    ip-api), each sized to max_workers + burst capacity, replacing a new
+    Session, connection, DNS lookup and TLS handshake on every lookup. In a
+    500x registry wave each alert made up to 2 VirusTotal + 2 OTX lookups,
+    every one on a new connection. See http_session.py.
+    """
+    return http_session.get_session("enrich")
 
 # Reverse DNS via dnspython for thread-safe per-call timeout.
 # Replaces the legacy socket.gethostbyaddr + socket.setdefaulttimeout
@@ -902,7 +915,7 @@ def geoip_lookup(ip_str):
         return cached
     result = {}
     try:
-        resp = requests.get(
+        resp = _http().get(
             f"http://ip-api.com/json/{ip_str}",
             params={"fields": "status,country,countryCode,city,org,as"},
             timeout=1
@@ -947,7 +960,7 @@ def abuseipdb_lookup(ip_str, api_key):
         return dict(cached)
     perf_diag.cache("abuse", "cache_miss")
     try:
-        resp = requests.get(
+        resp = _http().get(
             "https://api.abuseipdb.com/api/v2/check",
             headers={"Key": api_key, "Accept": "application/json"},
             params={"ipAddress": ip_str, "maxAgeInDays": 90},
@@ -1046,7 +1059,7 @@ def greynoise_lookup(ip_str, api_key, warn_on_429=True):
         # as no header on this endpoint (unauthenticated tier).
         headers["key"] = api_key
     try:
-        resp = requests.get(GREYNOISE_URL + ip_str, headers=headers,
+        resp = _http().get(GREYNOISE_URL + ip_str, headers=headers,
                             timeout=1)
 
         if resp.status_code == 404:
@@ -1407,7 +1420,7 @@ def _kev_fetch():
     try:
         # Explicit User-Agent: cisa.gov is CDN-fronted and CDNs commonly
         # 403 the default python-requests agent string.
-        resp = requests.get(KEV_CATALOG_URL, timeout=10,
+        resp = _http().get(KEV_CATALOG_URL, timeout=10,
                             headers={"User-Agent": "jrSOCtriage/1.1"})
         if resp.status_code != 200:
             perf_diag.cache("kev", "fetch_fail")
@@ -1555,7 +1568,7 @@ def epss_lookup(cves):
     state = "ok"
     if misses:
         try:
-            resp = requests.get(EPSS_URL,
+            resp = _http().get(EPSS_URL,
                                 params={"cve": ",".join(misses)},
                                 timeout=1)
             if resp.status_code == 429:
@@ -1734,7 +1747,7 @@ def vt_lookup(indicator, kind, api_key, warn_on_429=False):
     perf_diag.cache("virustotal", "cache_miss")
 
     try:
-        resp = requests.get(f"{VT_URL}/{endpoint}/{indicator}",
+        resp = _http().get(f"{VT_URL}/{endpoint}/{indicator}",
                             headers={"x-apikey": api_key,
                                      "Accept": "application/json"},
                             timeout=1)
@@ -1887,7 +1900,7 @@ def otx_lookup(indicator, kind, api_key, warn_on_429=False):
         headers["X-OTX-API-KEY"] = api_key
 
     try:
-        resp = requests.get(
+        resp = _http().get(
             f"{OTX_URL}/indicators/{ind_type}/{indicator}/general",
             headers=headers, timeout=1)
 
@@ -2019,13 +2032,53 @@ def extract_mitre(alert):
 
 def enrich_alert(alert, config, hosts_data, roles_data=None):
     """
-    Full enrichment pass for one alert.
+    Full enrichment pass for one alert: enrich_pre_dedup + enrich_post_dedup.
     Returns an enrichment dict ready for prompt building and GELF shipping.
+
+    The pipeline (main._process_alert_inner) does NOT call this: it calls
+    the two halves separately, with is_duplicate() between them, so only
+    dedup survivors pay for the post-dedup half. This wrapper is for the
+    standalone smoke tests and one-shot callers that want the whole thing.
 
     roles_data (optional) is the loaded roles.json. When provided, the alert
     host's role(s) are resolved to their description/notes context for the
     prompt. Omitted/None → no role context (the feature degrades cleanly;
     existing deployments without roles.json behave exactly as before).
+    """
+    enrichment, host_record = enrich_pre_dedup(alert, config, hosts_data)
+    if not enrichment:
+        return enrichment
+    return enrich_post_dedup(alert, config, hosts_data, enrichment,
+                             host_record, roles_data=roles_data)
+
+
+def enrich_pre_dedup(alert, config, hosts_data):
+    """
+    The part of enrichment dedup needs, and nothing else. Runs on EVERY
+    alert, duplicates included, so it must stay local and cheap.
+
+    WHY (Kevin decided 2026-12-15: "virus total should not be running
+    pre-dedup" ... "Most of the expensive stuff doesn't. anything running
+    pre-dedup is ~90* more expensive."): until v1.2 the whole of
+    enrich_alert ran before is_duplicate(), so every duplicate also paid
+    for external-IP lookups (AbuseIPDB, GreyNoise, ip-api, whois), KEV,
+    EPSS and the VirusTotal/OTX hash lookups. In the 2026-12-15 500x
+    registry storm that put 64 of 85 workers inside vt_lookup, stalled
+    submission, and grew the ingest backlog in memory. This is the ITEM 23
+    agreed split (item23_findings.md, "ENRICH/DEDUP SPLIT — AGREED DESIGN"):
+    canonical resolution pre-dedup, full enrichment post-dedup.
+
+    What stays here, and why each is needed before dedup:
+      - canonical_hostname: half of the dedup key. hosts.json match, the
+        LOAC carve-out, and the CACHED PTR lookup (resolve_canonical_
+        hostname) — the one network call left pre-dedup, and cached.
+      - dedup_key: rule.id + canonical_hostname.
+      - gl2_rule_id: main.py reads it before dedup for the per-rule
+        dedup_silence_seconds override.
+
+    Returns (enrichment, host_record). host_record is handed to
+    enrich_post_dedup so the hosts.json match is not redone. A non-dict
+    alert returns ({}, None), as enrich_alert always has.
     """
     # Defensive entry guard: malformed input (None, non-dict) returns empty
     # enrichment rather than crashing. Should never happen in normal flow
@@ -2033,7 +2086,7 @@ def enrich_alert(alert, config, hosts_data, roles_data=None):
     # malformed line in the alert file taking down the worker.
     if not isinstance(alert, dict):
         logger.warning("enrich_alert called with non-dict input; returning empty enrichment")
-        return {}
+        return {}, None
 
     from ingest import safe_get
 
@@ -2042,6 +2095,31 @@ def enrich_alert(alert, config, hosts_data, roles_data=None):
     # --- Canonical hostname resolution ---
     canonical_hostname, host_record = resolve_canonical_hostname(alert, hosts_data, config)
     enrichment["canonical_hostname"] = canonical_hostname
+
+    # --- Dedup key: rule.id + canonical_hostname ---
+    rule_id = safe_get(alert, "rule", "id", default="unknown")
+    enrichment["dedup_key"] = f"{rule_id}|{canonical_hostname}"
+
+    # Read by main.py before dedup (per-rule silence override). Set again,
+    # to the same value, with the other flat fields in enrich_post_dedup.
+    enrichment["gl2_rule_id"] = safe_get(alert, "rule", "id")
+
+    return enrichment, host_record
+
+
+def enrich_post_dedup(alert, config, hosts_data, enrichment, host_record,
+                      roles_data=None):
+    """
+    Everything else — dedup SURVIVORS only. Fills `enrichment` (the dict
+    enrich_pre_dedup returned) in place and returns it. This is where every
+    network lookup lives: internal-IP PTR, external-IP enrichment
+    (AbuseIPDB, GreyNoise, ip-api, whois, VirusTotal/OTX on IPs), KEV,
+    EPSS, and the VirusTotal/OTX hash lookups.
+
+    The dict is per-alert and owned by the calling worker; nothing here is
+    shared, so filling it in place needs no synchronization.
+    """
+    from ingest import safe_get
 
     agent_name = safe_get(alert, "agent", "name")
     agent_ip   = safe_get(alert, "agent", "ip")
@@ -2071,9 +2149,7 @@ def enrich_alert(alert, config, hosts_data, roles_data=None):
     else:
         enrichment["agent_role_context"] = []
 
-    # --- Dedup key: rule.id + canonical_hostname ---
-    rule_id = safe_get(alert, "rule", "id", default="unknown")
-    enrichment["dedup_key"] = f"{rule_id}|{canonical_hostname}"
+    # (dedup_key and canonical_hostname were set in enrich_pre_dedup.)
 
     # --- IP extraction ---
     ips = extract_ips(alert)
@@ -2426,14 +2502,12 @@ def enrich_alert(alert, config, hosts_data, roles_data=None):
     # suppressed — so the prompt's "Alert trail" line can show storm
     # duration accurately. Falls back to the alert's own timestamp on
     # a fresh dedup_key (cache miss = first occurrence in current window).
-    # TIMING NOTE: this read happens BEFORE main.py's is_duplicate()
-    # call (enrichment creates the dedup_key the check needs). For the
-    # first alert after a silence-window expiry, the cache still holds
-    # the EXPIRED window's timing here — main.py corrects these two
-    # fields immediately after is_duplicate() returns False (fresh
-    # window confirmed), so the prompt and GELF ship see fresh values.
-    # The pre-dedup DB record retains the uncorrected read; v1.1 may
-    # move window-timing ownership out of enrichment entirely.
+    # TIMING NOTE (v1.2): this now runs AFTER main.py's is_duplicate()
+    # (enrich_post_dedup is survivors-only), so the cache holds the fresh
+    # window is_duplicate just opened, not an expired one. main.py still
+    # overwrites both fields with the alert's own timestamp right after
+    # this returns, as before; when the alert has no timestamp, these
+    # values are the fresh window's, which is the correct storm start.
     from dedup import get_last_seen
     alert_ts = safe_get(alert, "timestamp")
     cache_entry = get_last_seen(enrichment["dedup_key"])

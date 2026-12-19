@@ -741,6 +741,80 @@ _VT_INTERPRETATION_NOTE = (
 
 _VT_ROLE_LABEL = {"current": "current file", "previous": "previous content"}
 
+# Registry FIM (1.2, 2026-12-17). For a Wazuh registry-value change the
+# syscheck md5/sha1/sha256 are hashes of the VALUE DATA (the bytes stored
+# in the value), not of a file. enrich.extract_hashes takes them like any
+# FIM hash and VT/OTX are still asked — deliberately: a payload stored
+# raw in a registry value (fileless malware) has the payload's own hash
+# and can match VT. What changes is the presentation: without it the
+# file-hash note above ("unknown hashes on unexpected paths deserve MORE
+# scrutiny") turned every routine registry rewrite (BAM last-run
+# timestamps, counters) into a reason to NOTE — found in the Haiku 5.5
+# thinking-off review, rule 750 / BAM conhost.exe on am5. The registry
+# notes ride AFTER the general note so they are the last word for the
+# hash lines; IP lines in the same block keep the general wording.
+_REGISTRY_ROLE_LABEL = {"current": "current registry value data",
+                        "previous": "previous registry value data"}
+
+_VT_REGISTRY_NOTE = (
+    "This alert is a registry change: the hashes above are of the data "
+    "stored in a registry value, not of a file. Ordinary registry data "
+    "(timestamps, counters, settings) is never submitted to VirusTotal, "
+    "so \"not in VT corpus\" is expected for these hashes and is NOT a "
+    "reason for extra scrutiny - judge the change by the registry key, "
+    "the value and the host context. A detection hit on registry value "
+    "data is still strong evidence: it means known-malicious content "
+    "(for example a fileless malware payload) is stored in the registry."
+)
+
+_OTX_REGISTRY_NOTE = (
+    "This alert is a registry change: the hashes above are of the data "
+    "stored in a registry value, not of a file. \"No community reports\" "
+    "is expected for ordinary registry data and is NOT a reason for "
+    "extra scrutiny. A pulse reference on registry value data is still "
+    "a strong lead: known-malicious content may be stored in the registry."
+)
+
+
+def _is_registry_fim(alert):
+    """
+    True when the alert is a Wazuh registry FIM event, i.e. its syscheck
+    hashes describe registry value data rather than a file. Any one of
+    three markers is enough (they normally all agree):
+      - a rule group starting with "syscheck_registry"
+      - syscheck.path starting with "HKEY_"
+      - syscheck.value_name present
+    Pure function of the alert — no shared state.
+    """
+    if not isinstance(alert, dict):
+        return False
+    sc = alert.get("syscheck")
+    if not isinstance(sc, dict):
+        return False
+    rule = alert.get("rule")
+    groups = rule.get("groups") if isinstance(rule, dict) else None
+    if isinstance(groups, list) and any(
+            isinstance(g, str) and g.startswith("syscheck_registry")
+            for g in groups):
+        return True
+    path = sc.get("path")
+    if isinstance(path, str) and path.lstrip().upper().startswith("HKEY_"):
+        return True
+    return "value_name" in sc
+
+
+def _registry_role(role, alert):
+    """Role label for a registry hash, with the value's size when the
+    alert carries it (size_after / size_before) — a 24-byte value can't
+    hold a payload, and the model should see that."""
+    label = _REGISTRY_ROLE_LABEL.get(role, "registry value data")
+    sc = alert.get("syscheck") if isinstance(alert, dict) else None
+    if isinstance(sc, dict):
+        size = sc.get("size_after" if role == "current" else "size_before")
+        if isinstance(size, (int, str)) and str(size).strip().isdigit():
+            label += f" ({str(size).strip()} bytes)"
+    return label
+
 
 def _vt_line(prefix, entry):
     """Render one VT result line. Returns None for skip-states."""
@@ -772,7 +846,7 @@ def _vt_line(prefix, entry):
     return None  # future-proof: unrecognized state, skip
 
 
-def build_vt_block(enrichment):
+def build_vt_block(enrichment, alert=None):
     """
     Build the VIRUSTOTAL block from vt_hashes (enrich_alert) and the
     vt_* fields on external_context records (enrich_external_ip).
@@ -782,13 +856,29 @@ def build_vt_block(enrichment):
     interpretation note only ever rides actual results. Hash lines
     render first (they're the headline), current-file before
     previous-content (extraction order), then IP lines.
+
+    alert (optional, 1.2): when it is a registry FIM event the hash lines
+    are labelled as registry value data, "not in VT corpus" is marked as
+    expected, and _VT_REGISTRY_NOTE follows the general note. Without
+    alert (or for file FIM) the output is unchanged from 1.1.
     """
+    registry = _is_registry_fim(alert)
     lines = []
+    hash_lines = 0
     for e in enrichment.get("vt_hashes", []):
-        role = _VT_ROLE_LABEL.get(e.get("role"), "file")
-        line = _vt_line(f"- {role} {e.get('hash', '?')}", e)
+        if registry:
+            role = _registry_role(e.get("role"), alert)
+        else:
+            role = _VT_ROLE_LABEL.get(e.get("role"), "file")
+        prefix = f"- {role} {e.get('hash', '?')}"
+        if registry and e.get("state") == "not_known":
+            line = (f"{prefix}: not in VT corpus - expected for registry "
+                    f"value data")
+        else:
+            line = _vt_line(prefix, e)
         if line:
             lines.append(line)
+            hash_lines += 1
     for ext in enrichment.get("external_context", []):
         if "vt_state" not in ext:
             continue
@@ -804,6 +894,8 @@ def build_vt_block(enrichment):
         return None
 
     lines.append(_VT_INTERPRETATION_NOTE)
+    if registry and hash_lines:
+        lines.append(_VT_REGISTRY_NOTE)
     return "\n".join(lines)
 
 
@@ -873,7 +965,7 @@ def _otx_line(prefix, entry):
     return None  # future-proof: unrecognized state, skip
 
 
-def build_otx_block(enrichment):
+def build_otx_block(enrichment, alert=None):
     """
     Build the OTX COMMUNITY INTELLIGENCE block from otx_hashes
     (enrich_alert) and the otx_* fields on external_context records
@@ -886,13 +978,22 @@ def build_otx_block(enrichment):
     lines sit behind the external-alert gate), current-file before
     previous-content (extraction order), then IP lines. Role labels
     are shared with VT — same extraction, same vocabulary.
+
+    alert (optional, 1.2): registry FIM events get the registry labels
+    and _OTX_REGISTRY_NOTE after the general note — see build_vt_block.
     """
+    registry = _is_registry_fim(alert)
     lines = []
+    hash_lines = 0
     for e in enrichment.get("otx_hashes", []):
-        role = _VT_ROLE_LABEL.get(e.get("role"), "file")
+        if registry:
+            role = _registry_role(e.get("role"), alert)
+        else:
+            role = _VT_ROLE_LABEL.get(e.get("role"), "file")
         line = _otx_line(f"- {role} {e.get('hash', '?')}", e)
         if line:
             lines.append(line)
+            hash_lines += 1
     for ext in enrichment.get("external_context", []):
         if "otx_state" not in ext:
             continue
@@ -910,6 +1011,8 @@ def build_otx_block(enrichment):
         return None
 
     lines.append(_OTX_INTERPRETATION_NOTE)
+    if registry and hash_lines:
+        lines.append(_OTX_REGISTRY_NOTE)
     return "\n".join(lines)
 
 
@@ -1373,7 +1476,7 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
     # Suppressed entirely unless VT produced results for this alert;
     # the interpretation note (with the locked evidence-asymmetry
     # framing) rides inside the block (see build_vt_block).
-    vt_block = build_vt_block(enrichment)
+    vt_block = build_vt_block(enrichment, alert=alert)
     if vt_block:
         sections.append("\nVIRUSTOTAL (antivirus engine detections):")
         sections.append(vt_block)
@@ -1385,7 +1488,7 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
     # Suppressed entirely unless OTX produced results for this alert;
     # the interpretation note (name-skepticism lead) rides inside the
     # block (see build_otx_block).
-    otx_block = build_otx_block(enrichment)
+    otx_block = build_otx_block(enrichment, alert=alert)
     if otx_block:
         sections.append("\nOTX COMMUNITY INTELLIGENCE "
                         "(analyst-contributed threat reports):")

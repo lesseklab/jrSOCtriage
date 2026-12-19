@@ -100,8 +100,18 @@ much low-severity context you keep around. Pick based on what
 your local LLM can sustain and how much NOTE visibility you want.
 
 
-DEDUPLICATION VERSUS WAZUH FREQUENCY THRESHOLDS
-------------------------------------------------
+DEDUPLICATION VERSUS WAZUH FREQUENCY THRESHOLDS AND TIMEOUTS
+-----------------------------------------------------------
+
+How jrSOCtriage's dedup works: it groups alerts by Wazuh rule and
+host. The first alert is triaged at once and opens a window of
+dedup_silence_seconds (default 240), timed from that first alert.
+Repeats inside the window are not triaged or shipped; they are
+counted. Repeats do not extend the window. If the rule is still
+firing on that host after the window ends, the next alert is
+triaged as a new one. So a source that keeps firing is triaged
+once per window (per host and rule), and a burst that stops inside
+the window is triaged once.
 
 If you already run Wazuh frequency-threshold rules — rules that
 fire only after a signature occurs N times in a time window — you
@@ -118,11 +128,12 @@ are measured on a configuration with no Wazuh-side frequency
 thresholds, so the collapse ratio here is higher than you will see
 if you filter upstream.)
 
-The two mechanisms are not equivalent, and the difference matters:
+How the mechanisms compare:
 
-  - Deduplication fires the first occurrence immediately. The first
+  - Versus a Wazuh frequency threshold ("fire after N in T"):
+    deduplication fires the first occurrence immediately. The first
     time a signature appears, it goes straight to triage with no
-    delay; dedup suppresses only the repeats that follow within the
+    delay; dedup holds back only the repeats that follow within the
     window. A frequency threshold does the opposite: it stays
     silent until the Nth occurrence, so you are blind to the
     condition until it crosses the count. A threshold of "fire
@@ -131,32 +142,39 @@ The two mechanisms are not equivalent, and the difference matters:
     a frequency threshold can miss it entirely; deduplication
     cannot, because the first occurrence always reaches triage.
 
-  - Deduplication preserves the frequency information. The
-    suppressed repeats are counted and aggregated, so the count is
-    retained and available to the LLM and the operator — the alert
-    that reaches triage carries "this fired 47 times in the window."
-    A frequency threshold discards the first N-1 occurrences
-    outright; that information is gone.
+  - Versus a Wazuh timeout suppression (a rule that fires once and
+    is then ignored for N seconds): jrSOCtriage's dedup works about
+    the same. The first alert is triaged at once and repeats are
+    held back until the window ends.
 
-  - Deduplication runs on every alert. Because it has no
-    first-detection cost and preserves the count, there is no
-    downside to applying it universally — a high-value
-    must-see-immediately alert and a noisy low-value alert get the
-    same safe treatment. A frequency threshold, because it delays
-    first detection and discards occurrences, can only be applied
-    selectively, to known-noisy rules where missing the first few
-    is acceptable. That means per-rule classification and tuning;
-    deduplication needs none.
+  - The one difference from either: jrSOCtriage still counts the
+    repeats it holds back, in its own database. The next time that
+    rule fires on that host and gets triaged, the count shows in the
+    frequency baseline (last hour / 24 hours / 7 days), and
+    escalation_multiplier can escalate on it. The count is not added
+    to the first alert's record (it was triaged before the repeats
+    arrived), and it is not sent to Graylog.
 
-The practical consequence: deduplication and frequency thresholds
-can coexist without conflict, but once jrSOCtriage's dedup is in
-place the upstream frequency thresholds are largely redundant —
-they are not reducing volume that dedup would not already reduce,
-and they are costing you earlier alerting and retained frequency
-data. If you have frequency-threshold rules at the Wazuh manager,
-you can relax or remove them and let jrSOCtriage's dedup do the
-same job, gaining earlier first-alerting and retained occurrence
-counts at the same alert volume.
+  - Deduplication runs on every alert. Because the first
+    occurrence is never delayed, it is safe to apply universally —
+    a high-value must-see-immediately alert and a noisy low-value
+    alert get the same treatment. A frequency threshold, because it
+    delays first detection, can only be applied selectively, to
+    known-noisy rules where missing the first few is acceptable.
+
+The practical consequence: deduplication and Wazuh-side
+thresholds or timeouts can coexist without conflict. A frequency
+threshold delays first detection, so if you have them only to
+reduce volume, jrSOCtriage's dedup does the same job without the
+delay. Timeout suppressions do about what dedup does; keep them if
+you rely on them to reduce what reaches your Wazuh archive or other
+consumers.
+
+Suricata alerts: Wazuh files every Suricata alert under one rule
+(86601) whatever the signature, so dedup — keyed by rule and host —
+treats different signatures on the same host as repeats of each
+other. See "SURICATA SIGNATURES SHARE ONE WAZUH RULE" under
+RULES.JSON for the workaround.
 
 
 jrSOCtriage is designed to be shaped by expanding and refining
@@ -221,26 +239,25 @@ running a single deployment.
 ENTERPRISE / MULTI-DOMAIN DEPLOYMENT NOTE
 -----------------------------------------
 
-v1.0 does not provide native multi-tenant operation or
-horizontally-scaled jrSOCtriage clustering. A workable enterprise
-deployment pattern is to run separate jrSOCtriage instances per
-security domain (for example: DMZ, workstations, servers, cloud,
-a subsidiary, a lab), each with its own config, rules, host notes,
-database, credentials, and LLM endpoint policy, each feeding
-enriched records into its own Graylog node or stream. This
-preserves isolation between domains and avoids pretending v1.0 has
-tenant-aware internals.
+jrSOCtriage is designed for multiple tenants: one instance per
+tenant. A tenant is a security domain (for example: DMZ,
+workstations, servers, cloud, a subsidiary, a lab) or a client org.
+Each instance has its own config, rules, host notes, database,
+credentials, and LLM endpoint policy, so domains stay isolated from
+each other; several instances can run on the same VM.
 
-When multiple instances ship into one shared Graylog, set
-deployment.org and deployment.security_domain in each instance's
-config (top of the Config tab). They stamp every record with
-jrsoc_org and jrsoc_security_domain so each org or domain can filter
-and search only its own alerts on the shared instance. See
-graylog_searches.txt for the search syntax.
+The tenant identity is built in. Set deployment.org and
+deployment.security_domain in each instance's config (top of the
+Config tab). They stamp every record with jrsoc_org and
+jrsoc_security_domain, so many instances can ship into one shared
+Graylog and each org or domain can filter and search only its own
+alerts there, while the shared Graylog gives you one console across
+all of them. See graylog_searches.txt for the search syntax.
 
-This is an architectural workaround, not a supported v1.0
-enterprise mode. The tooling that turns this manual per-instance
-pattern into a managed one is a deliberate path on the roadmap.
+What a single instance does not do (1.2): serve more than one tenant
+itself — there is no tenant context inside one instance, and no
+clustering of instances. The tooling that manages many instances as
+one is a deliberate path on the roadmap.
 Roles (roles.json with shared context, so context is written once
 per role instead of once per host) shipped in v1.0. The remaining
 steps: the config-to-database migration plus periodic config sync
@@ -257,11 +274,8 @@ concurrent-write locking to manage); and true multi-tenancy (v2.0 —
 one cluster, one interface, tenant context per session, where the
 per-instance isolation collapses into a single tenant-aware
 deployment). Each step builds on the last, and multi-tenancy is the
-v2.0 through-line. See roadmap.md. The per-instance pattern works
-today because each instance is exactly the single-domain
-deployment v1.0 is built for — a team of trusted administrators
-sharing one instance; you are running N independent deployments,
-not one tenant-aware one.
+v2.0 through-line. See roadmap.md. Until then each instance is
+one tenant, run by a team of trusted administrators who share it.
 
 RUNNING jrSOCtriage ON A WAZUH-MONITORED HOST
 ---------------------------------------------
@@ -489,9 +503,11 @@ WHAT'S ESTIMATED — CLOUD-LLM CEILING
 -------------------------------------
 
 Local-LLM inference is the slowest stage in a local-primary
-deployment, dominating end-to-end latency at 10-20 seconds per
-call. With cloud LLM endpoints (Haiku-tier, ~4-6 sec/call as
-measured against jrSOCtriage prompts of 13-21k chars) and
+deployment, dominating end-to-end latency (Qwen4-35B-A3B on a 24 GB
+card, December 2026: median 3.7 s with thinking off, ~7.4 s with
+thinking on; p95 4.5 s / 12.7 s). With cloud LLM endpoints (GPT-6
+Luna and Claude Haiku 5.5 with thinking off: median ~2 s, p95
+3.3–3.9 s against jrSOCtriage prompts of 13-21k chars) and
 corresponding API rate quotas in the hundreds of RPM, the LLM
 stage stops being the bottleneck and the pipeline can sustain
 substantially more throughput.
@@ -513,12 +529,13 @@ alerts are dropped by dedup or rule-level/rules.json filtering
 before the LLM stage; only the alerts that actually reach the
 LLM count toward these rates. The figures below are RAW sustained
 per-worker capacity against GPT-4.1-mini (~2-3 second average
-response on this project's prompts). They do NOT include headroom
-— the worker-sizing math elsewhere in this document applies a
-40% headroom multiplier (×1.40) on top of these raw figures, and
-you should always provision with that headroom rather than sizing
-to the raw rate (a worker running flat-out has no margin for
-latency wobble or burst):
+response on this project's prompts, 1.1 era). They do NOT include
+headroom — the worker-sizing formula (HOW TO SIZE WORKERS FOR YOUR
+DEPLOYMENT) sizes from the p95 response time with a further 30%
+margin, and you should always provision with that headroom rather
+than sizing to the raw rate (a worker running flat-out has no margin
+for latency wobble or burst). The per-worker rate depends on your
+model's current measured times — 60 / p95 calls per minute:
 
   - 1 worker:     ~20 LLM calls/min raw sustained
   - 10 workers:   ~200 LLM calls/min raw sustained
@@ -539,8 +556,8 @@ These rates assume GPT-4.1-mini's speed. A slower endpoint
 lowers the per-worker rate proportionally — see the
 conservative-floor table in the SCALING CEILING section for
 slow-endpoint numbers. Size to your actual endpoint's measured
-response time, and always apply the 40% headroom from the
-sizing math.
+response time, and always apply the headroom from the sizing
+formula.
 
 For most home-lab and small-team deployments, these ceilings
 are not the binding constraint. Cost is — see "DON'T OVER-
@@ -554,28 +571,29 @@ spends roughly $2,000/year on GPT-4.1-mini — about 10× more,
 because the LLM sees 10× more alerts. These figures are
 derived from a measured per-call rate of $0.0023 against
 this project's full-fat prompts (13-21k characters with full
-enrichment) billed on GPT-4.1-mini. GPT-4o mini is the cheaper option at comparable triage quality
-AND the same per-call speed: measured ~$0.0007/call at
+enrichment) billed on GPT-4.1-mini in mid-2026 (1.1); OpenAI's
+prices may have changed since. GPT-4o mini was the cheaper option in 1.1 —
+no longer recommended, its speed is no longer consistent: measured ~$0.0007/call at
 the same prompt sizes (its token pricing, $0.15/1M in and
 $0.60/1M out, is roughly 0.375× GPT-4.1-mini's — well under
 half), which brings the same volumes to roughly $60/year
 (filtered) and $600/year (escalate-everything). GPT-6 Luna measured
 ~$0.000814 per uncached call on the same prompts — about 16% above
 GPT-4o mini despite its lower per-token list price — or roughly
-$70/year (filtered) and $710/year (escalate-everything). The same-speed
-claim is now measured head-to-head in clean current samples: on
-this project's full-fat prompts GPT-4.1-mini runs ~2.1s median
-(15 calls) and GPT-4o mini ~2.0-2.2s median (two 19-call samples)
-— effectively identical. Use the median, not the mean, at these
-sample sizes — a single outlier drags the mean (one 4o-mini
-sample caught an 11.6s outlier while its median held at ~2.2s).
-(An earlier ~3.1s 4.1-mini figure was from an OpenAI service-
-degradation period — superseded by the ~2.1s clean median.) There
-is no latency penalty for the cheaper model. Cloud latency varies
-with provider conditions, so measure your own. Since GPT-4o
-mini matches GPT-4.1-mini on both speed and triage quality at
-under half the cost, it is the sensible default cloud endpoint
-for essentially all deployments. Other validated cloud
+$70/year (filtered) and $710/year (escalate-everything). (Luna's cost
+was measured with its default reasoning; with reasoning off — the 1.2
+default — it writes fewer output tokens, and the real cost per call
+is probably 15–30% lower; an estimate, not yet measured.) In 1.1-era
+clean samples on this project's full-fat prompts, GPT-4.1-mini ran
+~2.1s median (15 calls) and GPT-4o mini ~2.0-2.2s median (two
+19-call samples). Use the median, not the mean, at these sample
+sizes — one 4o-mini sample caught an 11.6s outlier while its median
+held at ~2.2s. Since then, both have had days when calls suddenly
+take about twice as long, all day, for days on end, so neither is
+recommended in 1.2. Of the two, GPT-4o mini was faster and GPT-4.1
+mini slightly better at sorting and instructions. GPT-6 Luna with
+reasoning off is the 1.2 cloud recommendation. Cloud latency varies
+with provider conditions, so measure your own. Other validated cloud
 endpoints (Claude Haiku 4.5, Gemini 3 Flash Preview) have
 different per-token pricing and have not been measured at
 the same prompt sizes — verify your specific provider's
@@ -588,6 +606,16 @@ WORKED EXAMPLE — SUSTAINED CAPACITY AND COST TEST
 The capacity and cost figures in this document are anchored on an
 end-to-end synthetic load test: the full pipeline run for sustained
 hours at rates far above any realistic deployment.
+
+The current headline is the 1.2 load tests (December 2026): this
+lab's real alert stream cloned 1000 times, about 23–24 thousand
+alerts a minute (~34M a day), minimum rule level 5, cloud LLM, one
+hour per run, on a 4-vCPU VM with the standard Python build. Every
+alert read was processed, with nothing failed in the pipeline and
+nothing pending at the end. The heaviest run made 12,000 LLM calls
+in the hour (peak 997 a minute). Full table under STORM TEST
+HISTORY → 1.2 load tests. The 1.1 runs below are kept for their
+cost figures and per-worker detail.
 
 How the load was generated (this matters for interpreting the
 numbers): the harness does not invent arbitrary alerts. It
@@ -620,9 +648,9 @@ stage in isolation.
 
 An important point about what these numbers mean: the pipeline did
 not "top out" at 29.8M/day. It cleanly handled everything it was
-handed, and 29.8M/day is simply the most load the multiplied organic
-volume ever produced in a test hour — not a limit the pipeline
-reached. The true ceiling is higher; the test just never fed it
+handed, and 29.8M/day was simply the most load the multiplied organic
+volume produced in a 1.1 test hour — not a limit the pipeline
+reached (the 1.2 tests went on to ~34M/day). The true ceiling is higher; the test just never fed it
 more. Even the smallest of the three hours (~26M/day) is roughly 29×
 the ~900k/day the pipeline was originally designed for, so the whole
 test band sits far above any realistic deployment.
@@ -655,7 +683,8 @@ less.
 
 The two escalation modes have different ceilings, both established
 on clean runs. In level-6 mode — the normal, buyer-typical setting —
-the pipeline is proven to the ~29.8M/day rate above. In
+the pipeline is proven to the ~29.8M/day rate above (1.1), and the
+1.2 tests ran clean to ~34M/day at minimum level 5. In
 escalate-everything mode, where every alert above the floor is sent
 to the LLM regardless of rules, the pipeline has run clean to a
 ~6.8–7.2M/day rate. (Escalate-everything's ceiling is lower because
@@ -676,7 +705,9 @@ pipeline with the LLM stage disabled — to about ~30.9M alerts/day
 on a single consumer NVMe with on-disk SQLite, zero database-lock
 contention, and zero write retries. This confirms the database is
 nowhere near a bottleneck at any realistic scale and needs no
-special storage; on-disk is the recommended default. (The small
+special storage; on-disk is the recommended default. (1.2 testing
+went further: input peaking at ~84M alerts a day, with the LLM stage
+running, and zero lock messages — see WHERE IT ACTUALLY FAILS.) (The small
 difference between the ~29.8M with-LLM figure and this ~30.9M
 LLM-off figure is just where the two separate runs happened to land,
 not an architectural gap.)
@@ -698,28 +729,32 @@ ballpark guidance pending a future synthetic load-harness campaign
 across many worker counts. What they DO validate is the whole-
 pipeline capacity and the per-call cost basis the section relies on.
 
-WHERE THE ARCHITECTURE WOULD ACTUALLY BREAK
---------------------------------------------
+WHERE IT ACTUALLY FAILS
+-----------------------
 
-Beyond the cloud-LLM estimates above, the substrate begins to
-matter. In rough order of which limit hits first:
+From 1.2 load testing (December 2026):
 
-  1. AlertJSON ingest serialization — single ingester reads the
-     Wazuh file sequentially. No fan-out at this layer, by design.
-     At very high inbound rates this becomes the binding constraint
-     before any of the limits below.
+  1. On the standard Python build, the GIL fails first — before any
+     other part of the system. All of jrSOCtriage's Python work
+     (ingest, dedup, enrichment, prompt building, shipping) shares
+     one core. When that core is full, everything slows together and
+     alerts back up. Adding workers does not help past that point
+     and can lower capacity (each extra thread adds hand-off
+     overhead). The free-threaded build (see FREE-THREADED PYTHON)
+     spreads the same work across cores and lifts this limit.
 
-  2. Per-worker enrichment overhead — Python GIL and per-alert
-     enrichment cost (Graylog fetch, Zeek lookup, ntopng query,
-     AbuseIPDB lookup) limit how much each worker can do. Adding
-     workers helps until upstream APIs become the bottleneck.
+  The database is not where it fails: 1.2 testing ran on-disk SQLite
+  (no RAM drive) at input peaking near ~84M alerts a day with zero
+  lock messages.
 
-  3. Upstream API stress — Graylog and ntopng fetches scale
+Other limits, not reached in testing:
+
+  2. Upstream API stress — Graylog and ntopng fetches scale
      linearly with worker count. Both are configurable but have
      their own limits. For self-hosted Graylog, that's a tuning
      question on your side.
 
-  4. Graylog round-trip throughput. Each alert that reaches
+  3. Graylog round-trip throughput. Each alert that reaches
      Stream 2 generates Graylog traffic in BOTH directions:
 
      - Read (enrichment): graylog_fetch queries Graylog for the
@@ -761,9 +796,8 @@ matter. In rough order of which limit hits first:
 
      Multi-node Graylog clusters with load-balanced query and
      ingest scale this further regardless of network speed. At
-     very high volumes on separate hosts, this round trip is
-     jrSOCtriage's most likely real-world bottleneck, ahead of
-     any limit in jrSOCtriage itself. Colocating Graylog with
+     very high volumes on separate hosts, this round trip could
+     become a bottleneck alongside the GIL limit above. Colocating Graylog with
      jrSOCtriage sidesteps the network dimension entirely.
 
      These round-trip numbers are order-of-magnitude estimates,
@@ -785,20 +819,24 @@ matter. In rough order of which limit hits first:
      meaningfully higher or lower, and your context-window choice
      is the main thing that moves it.
 
-  5. AbuseIPDB rate limits — the free tier is 1000 lookups/day.
+  4. AbuseIPDB rate limits — the free tier is 1000 lookups/day.
      The enrich.py per-IP cache mitigates repeat lookups, but
      burst traffic from many distinct IPs can exhaust quota fast.
      Paid tiers raise the ceiling.
 
-  6. Cloud LLM API rate limits — provider-specific, typically in
+  5. Cloud LLM API rate limits — provider-specific, typically in
      the hundreds of RPM for paid tiers. Haiku is generous; Opus
      and other premium tiers are tighter.
 
 SQLite is not on this list as a throughput limit, and on-disk
-storage is no longer a contention concern either. The disk-bound
+storage is no longer a contention concern either. In 1.2 testing it
+took input peaking near ~84M alerts a day with zero lock messages,
+on-disk, with the LLM stage running. The disk-bound
 theoretical ceiling on reference hardware (consumer NVMe measured
-at ~5,200 fdatasync ops/sec, ~1 fsync per dedup-passing alert in
-v1.0) is on the order of hundreds of millions of alerts per day.
+at ~5,200 fdatasync ops/sec; one or two commits per dedup window —
+the window's opening row, plus a count update when it closes if
+it saw repeats) is on the order of hundreds of millions of alerts
+per day.
 More importantly, a direct stress test settled the practical
 question: on-disk single-disk SQLite was tested clean to
 **~30.9M raw alerts/day sustained (~1000× this project's normal
@@ -835,7 +873,7 @@ high-end consumer NVMe above; a lower-endurance or QLC drive has
 less headroom, though the database's low write rate keeps it
 comfortable there too.)
 
-v1.0's write profile is already minimal: dedup is in-memory,
+The write profile is already minimal: dedup is in-memory,
 baselines are computed from read-only queries, frequency writes
 are aggregated per dedup window (one row per window with an
 occurrence count, not one per raw alert), and each commit batches
@@ -875,7 +913,8 @@ agent compressed cleanly into a single dedup window (under 4
 minutes), producing one LLM call and one operator notification
 rather than 10,866. Over 20 separate storm events of 5,000+ alerts
 have been observed during continuous operation, plus numerous
-double-normal-volume days; all have been absorbed similarly. Storm
+double-normal-volume days; all have been absorbed similarly. The
+busiest day so far ran at about 3x normal volume (December 2026). Storm
 handling by the dedup-and-rules engine is not edge-case behavior
 in this deployment — it is daily operating reality, and has been
 since the week-one fixes landed.
@@ -904,6 +943,68 @@ Two things explain why storms are absorbed so easily in practice:
     worker count, endpoint speed, and escalation volume — measure
     it rather than assuming the same margin.
 
+1.2 load tests (December 2026). The real Wazuh alert stream from
+this project's lab, cloned 1000 times (about 23–24 thousand alerts a
+minute, about 34 million a day), minimum rule level 5, cloud LLM,
+standard Python build, 4 vCPU / 28 GB test VM on a Zen 5 host, one
+hour each. Every alert read was processed — read = submitted =
+completed — with 0 failed and nothing pending at the end:
+
+  Workers                  Model                           CPU   Memory
+  ------------------------ ------------------------------- ----- -------
+  20 resident + 240 burst  Claude Haiku 5.5, thinking off  36%   0.58 GB
+  50 resident + 210 burst  GPT-6 Luna, default reasoning   49%   0.84 GB
+  260 resident, burst off  GPT-6 Luna, default reasoning   ~99%  0.73 GB
+
+  CPU = average over the hour, as a share of one core. Memory = the
+  service's peak.
+
+  A caveat on every CPU percentage in this document: they were taken
+  inside a VM on a consumer Zen 5 desktop, where one host core fully
+  busy shows as roughly 150–170% in the guest's own figures. So "one
+  core" here is the guest's measure, not the host's, and the same
+  work can read differently on bare metal or another hypervisor.
+  Know your system.
+
+  The 260-resident run made 12,000 LLM calls in the hour (peak 997 a
+  minute, mean 8.2 s each, p95 13.5 s), worst processing time 35.5 s,
+  with 3 FAILED verdicts (2 timeouts at 35 s, 1 connection failure).
+  It ran at the edge of one core all hour without tipping over. The
+  two burst runs show the shape we recommend for cloud: a small
+  resident pool and burst mode for the peaks, at a third to a half of
+  the CPU (see QUALITY OF SERVICE).
+
+1.2 SMB-scale test (December 2026). One RTX 3090 (Qwen4 3-bit,
+thinking off, no anonymization) as primary, with burst mode to GPT-6
+Luna (reasoning off, anonymization on); the lab's alert stream cloned 40 times (an ~800-host network),
+minimum rule level 5, 4 resident workers, burst queue-wait 20 s, one
+hour.
+
+  Test method: because of the way we test, there is no smooth alert
+  baseline. Every level-5+ alert arrives as a surge — its 40 copies
+  4 seconds apart — so the smallest is about 5% of the network
+  alerting within about 2½ minutes. Real networks alert far more
+  evenly, with a large surge only now and then.
+
+  60,598 alerts in the hour (~1.4M a day), 92% removed by dedup,
+  440 LLM calls (~10,500 a day). Read = completed, 0 failed, nothing
+  pending at the end; no 429s, 5xx errors, timeouts or failovers. LLM
+  response mean 3.05 s, p95 4.9 s. The pipeline used 2.2% of one CPU
+  core and 139 MB of memory.
+
+  Two surges were made by hand during the run:
+    - Failed SSH logins from one host: 80 LLM calls in about
+      2½ minutes (representing about 10% of the network alerting at
+      once). The card took 37, burst sent 43 to the cloud.
+    - Logging on and off a domain controller: 240 LLM calls in about
+      6 minutes, peaking at 89 in one minute (representing about 30%
+      of the network alerting at once). The card ran at full rate and
+      took 104 (43%); burst sent 136 to the cloud.
+  The pipeline never fell more than 32 seconds behind, and burst
+  stood down within a minute of each peak. Outside the surges the
+  card carried 95% of the load; over the hour it took 58% of all
+  calls, and every cloud call fell in a surge minute.
+
 A storm here means hundreds of alerts arriving in seconds,
 sustained across a multi-minute window, or simply a day running at
 multiples of baseline volume. Real-world causes:
@@ -915,18 +1016,19 @@ multiples of baseline volume. Real-world causes:
     interface
 
 Beyond the tested envelope, the queue may grow faster than the
-LLM can process it, and alerts will back up. The pipeline does
-not currently implement adaptive burst capacity (e.g., temporarily
-activating cloud endpoints alongside local Ollama when queue
-depth exceeds a threshold). Adaptive surge handling — dynamic
-worker provisioning, queue-aware backpressure, and surge-triggered
-dedup widening — is the lead v1.2 deliverable (see roadmap.md).
-If your environment is storm-prone today, plan accordingly: tune
-rules.json aggressively for known-noisy rules, raise max_concurrent
-on your endpoints, configure a cloud fallback (which absorbs
-alerts that fail the local call but not alerts that succeed slowly),
-or filter more aggressively at the rule layer to keep the LLM from
-being asked to evaluate scanner traffic.
+LLM can process it, and alerts will back up. Since 1.2, burst mode
+(see QUALITY OF SERVICE) adds workers while alerts are waiting and
+sends their calls to your fallback or cloud endpoints — for example,
+a local primary with a cloud fallback gets extra cloud capacity only
+during the surge. Burst mode is off by default. If your environment
+is storm-prone, also: tune rules.json aggressively for known-noisy
+rules; raise processing.max_workers if you are cloud-primary (keep
+a local endpoint's max_concurrent at the server's parallel setting —
+above that, calls only queue inside the server); configure a cloud fallback (which absorbs alerts
+that fail the local call, and with burst mode on, alerts that would
+otherwise wait behind a slow local call); or filter more aggressively
+at the rule layer to keep the LLM from being asked to evaluate
+scanner traffic.
 
 WHAT WAS NOT EXERCISED
 ----------------------
@@ -936,8 +1038,9 @@ Not measured at any scale:
   - Multi-tenant or multi-site deployments
   - Sustained sub-second alert bursts of genuinely distinct
     (non-deduplicating) alerts
-  - Adaptive cloud burst capacity (not yet implemented;
-    planned as the lead v1.2 deliverable — see roadmap.md)
+  - Burst mode (1.2) in a real alert storm on a local-primary
+    deployment — it has run in production on small queue backups and
+    in the 1000x load tests, but not through a natural storm
   - Hardware-token or keyring-based credential storage (planned
     for v1.2 — see roadmap.md)
 
@@ -950,16 +1053,18 @@ have direct fixes available today:
 
   - SQLite lock timeouts → not expected on local disk at any
     realistic volume. On-disk single-disk SQLite tested clean to
-    ~30.9M raw alerts/day with zero lock contention (see the
-    SQLite section under the WORKED EXAMPLE). If you somehow see
+    ~30.9M raw alerts/day with zero lock contention, and 1.2 testing
+    ran it at input peaking near ~84M/day with zero lock messages
+    (see the SQLite section under the WORKED EXAMPLE). If you somehow see
     lock errors, first confirm the database is on LOCAL disk (not
     a network filesystem, which is unsupported) and not on a drive
     saturated by other writers. The RAM-disk (tmpfs) option exists
     but is for reducing drive wear / offloading a heavily-shared
     drive, not as a contention fix — see "HOSTING jrsoc.db IN RAM"
     earlier in this document.
-  - LLM endpoint queue backups → raise max_concurrent / add
-    workers, and if you are cloud-primary, move to a higher
+  - LLM endpoint queue backups → add workers (processing.max_workers,
+    or burst mode), and raise the cloud endpoint's max_concurrent
+    if it is the cap. If you are cloud-primary, move to a higher
     OpenAI (or other provider) rate-limit tier. Endpoint queue
     depth is usually a provider RPM-tier question, not a pipeline
     limit — higher tiers cost more but lift the ceiling
@@ -970,12 +1075,12 @@ have direct fixes available today:
     practical limit, since baseline queries run against the SQLite
     history table. If you are seeing this routinely after the
     RAM-disk migration, that is a real "approaching the edge of
-    what v1.0 targets" indicator.
+    what a single install targets" indicator.
 
-The v1.2+ roadmap addresses the remaining architectural
-constraints directly (adaptive surge handling and keyring
-credentials in v1.2; config migration with tenant abstraction in
-v1.3; cold-history PostgreSQL at v2.0).
+The roadmap addresses the remaining architectural constraints
+directly (burst mode shipped in 1.2.0; keyring credentials later in
+1.2; config migration with tenant abstraction in v1.3; cold-history
+PostgreSQL at v2.0).
 But for the two most common symptoms — lock timeouts and endpoint
 backups — you do not need to wait for a future version; the fixes
 are available now.
@@ -1417,8 +1522,8 @@ underlying config.json file.
 OPTION A: through the interface (recommended)
 
   1. Open the jrsoctriage-interface web UI.
-  2. Find the database path field. (As of v1.0 this lives near
-     the database section of the config form.)
+  2. Find the Database File field, in the Paths section of the
+     Config tab.
   3. Change the value from its current path (typically
      <install-dir>/jrsoc.db) to:
        /run/jrsoctriage_tmpfs/jrsoc.db
@@ -1615,7 +1720,8 @@ Reading it gives an attacker:
   - GreyNoise, VirusTotal, and AlienVault OTX API keys (v1.1
     threat-intelligence sources)
 There is no keyring integration, no environment-variable
-indirection, and no encryption at rest in v1.0. This is
+indirection, and no encryption at rest in 1.2 (keyring storage
+is planned for a later 1.2.x release). This is
 appropriate for a host with only trusted OS users. It is NOT
 appropriate for shared hosts where untrusted local users have
 accounts.
@@ -2939,6 +3045,15 @@ how many times Wazuh generates the alert.
 This is a blunt instrument — use rules.json for surgical control.
 
 ------------------------------------------------------------
+OPTION 4: BURST MODE (1.2 — see QUALITY OF SERVICE)
+------------------------------------------------------------
+
+Burst mode adds workers automatically while alerts are waiting and
+sends their calls to your fallback or cloud endpoints. It doesn't
+reduce the number of alerts to triage — it adds capacity for the
+length of the surge. Off by default.
+
+------------------------------------------------------------
 THROUGHPUT AND CONCURRENCY MODEL
 ------------------------------------------------------------
 
@@ -2960,7 +3075,13 @@ A practical sizing example, anchored on local Ollama:
     rules are tuned, so a single worker is typically enough.
 
 Tuning levers:
-  - llm.endpoints[].max_concurrent — workers per endpoint
+  - processing.max_workers — the number of alerts in flight at once,
+    and so the number of parallel LLM calls. The throughput lever.
+  - qos.burst_mode — extra workers only while alerts are waiting
+    (see QUALITY OF SERVICE)
+  - llm.endpoints[].max_concurrent — a per-endpoint cap on calls in
+    flight, not workers per endpoint (see HOW WORKERS, MAX CONCURRENT
+    AND STRATEGY FIT TOGETHER below)
   - filtering.min_rule_level — coarse gate before any LLM work
   - rules.json never_escalate / max_escalations_per_hour — surgical
     suppression of known-noisy rules. Without this, a major system
@@ -2971,9 +3092,9 @@ Tuning levers:
 What's intentionally still single-threaded:
   - SQLite database access — single writer per process is correct for
     SQLite; multi-writer would need WAL + BEGIN IMMEDIATE coordination
-    and isn't worth the complexity at v1.0 scale. This is a design
-    choice, not a capacity constraint: v1.0's per-alert write profile
-    is already minimal (one fsync per dedup-passing alert), and the
+    and isn't worth the complexity at this scale. This is a design
+    choice, not a capacity constraint: the write profile is already
+    minimal (one or two commits per dedup window), and the
     measured disk-bound ceiling on reference hardware is orders of
     magnitude above any realistic deployment. v2.0 swaps cold
     history (verdicts, audit log) to PostgreSQL.
@@ -2982,6 +3103,51 @@ What's intentionally still single-threaded:
 
 Neither is a runtime bottleneck at typical scales. The numbers above
 are LLM-bound, not database-bound or ingest-bound.
+
+------------------------------------------------------------
+HOW WORKERS, MAX CONCURRENT AND STRATEGY FIT TOGETHER
+------------------------------------------------------------
+
+  - processing.max_workers is the only setting that creates parallel
+    calls. Each worker carries one alert through the whole pipeline
+    and makes one LLM call at a time. Burst mode (1.2) adds workers
+    on top of it while alerts are waiting.
+  - max_concurrent is a per-endpoint cap, not workers per endpoint.
+    Calls in flight to an endpoint = the smaller of the workers
+    currently routed there and its max_concurrent. Defaults: 1 for
+    local endpoints, 10 for cloud.
+  - Fallback does not serialize. Every call starts at the priority-1
+    endpoint, so with 7 workers and two cloud endpoints at 10, all 7
+    calls run at once on the first endpoint and the second gets
+    none.
+  - The second endpoint gets a call only when a call to the first
+    fails (timeout, error, or a 429 still failing after retries). A
+    full endpoint is not a failure: workers over its cap wait for a
+    free slot there, with no time limit and without using up their
+    timeout, and do not move on. (Tested: 24 workers with the
+    primary capped at 1 sent all 24 calls to the primary and none to
+    the fallback.) To use spare capacity on a second endpoint, use
+    round robin or burst mode.
+  - Round robin spreads calls evenly by count across endpoints, so
+    total parallelism can reach the sum of the caps — but the worker
+    count is still the upper bound. A call whose turn lands on a full
+    endpoint waits there; a lower cap does not shift load to the
+    other endpoint.
+  - Local endpoints: max_concurrent = llama.cpp --parallel / Ollama
+    parallel (1). Cloud: your provider's rate limit.
+
+Three examples:
+
+  1. Local 24 GB card with a cloud fallback: max_workers a few
+     (2–4 — see PROVISIONING ABOVE THE MINIMUM), local
+     max_concurrent 1, cloud 10, strategy fallback. Every call goes
+     to the local card, one at a time; the cloud answers only when a
+     local call fails. Turn on burst mode and the cloud also takes extra
+     workers when alerts back up behind a slow local call.
+  2. Two cloud providers on fallback: max_workers 7, both at 10. All
+     7 calls run on the first provider; the second is a standby.
+  3. Two cloud providers on round robin: max_workers 14, both at 10.
+     Calls alternate, about 7 in flight on each.
 
 ------------------------------------------------------------
 SCALING — WHAT'S MEASURED AND WHAT'S ESTIMATED
@@ -2994,15 +3160,16 @@ it to failure. The actual ceiling is above the tested volumes, but
 how far above is unknown.
 
 For context: the original design target was roughly 900k alerts/day.
-Sustained load testing has since cleared that by more than 30×. The
+Sustained load testing has since cleared that by more than 35×. The
+1.2 load tests ran clean at ~34M alerts/day (minimum level 5, cloud
+LLM), including a run with 12,000 LLM calls in the hour. In 1.1 the
 pipeline ran clean at input rates up to ~29.8M alerts/day in
 level-6-plus-filters mode and to ~6.8–7.2M alerts/day in
 escalate-everything mode, with zero ingest loss and zero abandoned
-work at every rate. The level-6 figure is not a measured ceiling: the
-test load is this project's real, organic alert volume multiplied
-across synthetic hosts, so ~29.8M/day is simply the most that
-multiplication ever produced in a test hour — the pipeline processed
-all of it cleanly, so the true limit is higher. Testing stopped where
+work at every rate. None of these is a measured ceiling: the test
+load is this project's real, organic alert volume multiplied across
+synthetic hosts, and the pipeline processed all of it cleanly, so
+the true limit is higher. Testing stopped where
 it did because the volumes had so thoroughly exceeded the 900k design
 target that pushing higher at real API cost wasn't worth it.
 
@@ -3050,9 +3217,8 @@ filtering before the LLM stage):
                  not directly measured)
 
 Beyond 50 workers is untested — no numbers are quoted for it.
-The worker-sizing math applies a 40% headroom multiplier on top
-of these raw rates; provision to the headroom figure, not the raw
-rate.
+The worker-sizing formula sizes from the p95 response time plus a
+30% margin; provision to its figure, not the raw rate.
 
 For a slower endpoint such as Claude Haiku (~4-6 sec/call, roughly
 2× GPT-4.1-mini's response time), halve the per-worker numbers
@@ -3061,33 +3227,35 @@ section earlier in this document. Slower premium tiers (Opus,
 GPT-5) at 6-10 sec/call go lower still. Size to your actual
 endpoint's measured response time, not to a generic assumption.
 
-Where the architecture would actually break under sustained load:
-  1. AlertJSON ingest serialization — single ingester reads the Wazuh
-     file sequentially. No fan-out at this layer, by design. At very
-     high inbound rates this is the binding constraint.
-  2. Per-worker enrichment overhead — Python GIL and per-alert
-     enrichment cost (Graylog, Zeek, ntopng, AbuseIPDB) limit
-     per-worker throughput. Adding workers helps until upstream
-     APIs become the bottleneck.
-  3. Upstream API stress — Graylog and ntopng fetches scale linearly
+Where it actually fails under sustained load (measured in 1.2
+testing — see WHERE IT ACTUALLY FAILS earlier in this document):
+  1. GIL concurrency — on the standard build all Python work shares
+     one core; when it is full, everything slows together. It fails
+     before any other part of the system. Adding workers does not
+     help past that point; the free-threaded build lifts the limit.
+     See freethreaded_python.md for how to install it and get around
+     this limit.
+Not reached in testing:
+  2. Upstream API stress — Graylog and ntopng fetches scale linearly
      with worker count. Both are configurable but have their own
      limits.
-  4. AbuseIPDB rate limits — free tier is 1000 lookups/day. The
+  3. AbuseIPDB rate limits — free tier is 1000 lookups/day. The
      enrich.py per-IP cache mitigates repeat lookups, but burst
      traffic from many distinct IPs can exhaust quota fast.
-  5. Cloud LLM API rate limits — provider-specific, but typically
+  4. Cloud LLM API rate limits — provider-specific, but typically
      in the hundreds of RPM for paid tiers. Haiku is generous; Opus
      and other premium tiers are tighter.
 
 SQLite is deliberately not on this list as a throughput limit, and
 on-disk storage is not a contention limit either. The disk-bound
 theoretical ceiling on reference hardware (consumer NVMe at ~5,200
-fdatasync ops/sec, ~1 fsync per dedup-passing alert) is on the
+fdatasync ops/sec, one or two commits per dedup window) is on the
 order of hundreds of millions of alerts per day. The practical
 question was settled by direct test: on-disk single-disk SQLite
 ran clean to ~30.9M raw alerts/day with zero lock contention on a
 fully shared disk (high-end Gen4 consumer NVMe), no ceiling
-reached. The RAM-disk option (see "HOSTING jrsoc.db IN RAM"
+reached. 1.2 testing ran it at input peaking near ~84M/day,
+with the LLM stage running, and zero lock messages. The RAM-disk option (see "HOSTING jrsoc.db IN RAM"
 earlier) is now an optional wear/offload convenience, not a
 contention fix.
 
@@ -3103,6 +3271,237 @@ above are measured; the per-worker extrapolations to untested worker
 counts are estimates.
 
 ============================================================
+QUALITY OF SERVICE (1.2)
+============================================================
+
+The "QoS / Max Workers" card in the web interface holds Max Workers
+and three 1.2 settings: a longer timeout for high-severity alerts,
+burst mode, and the burst curve. All are off by default, and a
+config.json without a "qos" section runs as 1.1 did. Field-by-field
+reference: config_instructions.txt, QOS. Restart the pipeline after
+changing them.
+
+------------------------------------------------------------
+BURST MODE
+------------------------------------------------------------
+
+What it does: when the pipeline falls behind, burst mode adds extra
+workers on top of processing.max_workers for as long as LLM work is
+queued, and retires them shortly after the queue clears. Burst
+workers run the normal per-alert path; only their LLM calls are
+routed differently — to the burst targets.
+
+When it starts: when the oldest waiting alert has waited the
+queue-wait threshold (qos.burst_max_queue_wait_s; default = the
+average timeout of the endpoints taking normal traffic) AND 2 or more
+alerts are waiting. "Waiting" counts alerts no worker has picked up
+yet. Deduplication runs inside the worker, so the count includes
+alerts that will turn out to be duplicates, and burst can start more
+workers than there are LLM calls to make. That has a small cost: on
+the standard build every burst worker, busy or idle, adds some CPU
+and GIL contention until burst scales down, which happens only
+after the burst workers have all been idle for 10 seconds. And don't
+read the burst worker count as the number of LLM
+calls.
+
+Where burst workers' calls go (the burst targets):
+
+  Strategy                 Endpoints                    Burst targets
+  ----------------------   --------------------------   -----------------------
+  Fallback                 primary + fallback(s)        the fallback endpoints
+  Fallback                 one cloud endpoint           that cloud endpoint
+  Fallback                 one local endpoint           none (no spare capacity)
+  Round robin              all local                    none (no spare capacity)
+  Round robin              all cloud                    the cloud rotation
+  Round robin              local + cloud mixed          none (not supported)
+  Round Robin w/ Fallback  local rotation + fallbacks   the RR-fallback endpoints
+  Round Robin w/ Fallback  local rotation, no fallback  none
+  Round Robin w/ Fallback  cloud rotation               the cloud rotation
+  Round Robin w/ Fallback  mixed rotation               none (not supported)
+  Round Robin w/ Fallback  every endpoint flagged       as for Fallback
+
+  When there are no burst targets, burst mode stays off and the
+  start-up log says why ("[BURST] on, but nowhere to add workers:
+  ..."). A burst call that fails on every target still falls back to
+  the other endpoints, so it gets an answer if one is to be had.
+
+How many: burst capacity is the burst targets' total max_concurrent.
+When the targets also take normal traffic (a single cloud endpoint,
+or a cloud rotation), the regular workers already hold up to
+max_workers of those slots, so capacity = max_concurrent minus
+max_workers. With the curve off (default), burst goes straight to
+that capacity, never more than the alerts waiting. With the curve on
+(qos.burst_curve), it steps through qos.burst_tiers as the wait
+grows: by default 1 worker at 1× the threshold, 3 at 2×, and the full
+capacity at 3×.
+
+Scale-down: after 10 seconds of lower demand, burst workers are
+removed, newest first (with the curve on, one tier at a time). A
+retired worker finishes the alert it is on; nothing is cut off.
+
+Rate limits: a burst call that sees HTTP 429 removes the newest burst
+worker and blocks additions for 60 seconds (logged RATE_LIMITED).
+
+Daily limit: optional cap on burst calls per local day
+(qos.burst_daily_limit with burst_daily_unlimited false; unlimited by
+default). The count survives restarts in .burst_state.json next to
+config.json and resets at local midnight. When the cap is reached,
+burst mode stops for the rest of the day (BURST_LIMIT_REACHED);
+failover keeps working and failover calls are never counted.
+
+Example — a local 24 GB card with one worker and a cloud fallback,
+burst mode on: a slow local call (26–35 s) held the only worker, the
+queue wait passed 20 s, burst started 4, then 8, then 10 workers on
+the cloud endpoint, the cloud answered in 2–8 s each, and burst stood
+down about 10 seconds after the queue cleared. Alerts no longer sat
+behind one slow local call.
+
+Log lines (pipeline log / journal):
+
+  [BURST] on | targets: ... up to N worker(s) | starts when the oldest
+          waiting alert has waited Ns ... | curve ... | daily limit ...
+                                       (start-up: what burst will do)
+  [BURST] off                          (burst mode not enabled)
+  [BURST] start: +N -> N burst worker(s) on <targets> | oldest_wait=...
+  [BURST] up: / down: / stop: ...      (changes in the burst pool)
+  [BURST] RATE_LIMITED: HTTP 429 from a burst target ...
+  [BURST] BURST_LIMIT_REACHED: N burst calls today ...
+  [BURST] new day: daily burst-call count reset to 0
+
+Every answered LLM call's "responded in" line also ends with
+route=primary, route=failover or route=burst.
+
+Graylog: the field gl2_llm_route says how each alert's verdict was
+obtained — primary (the first endpoint it tried), failover (a later
+endpoint after the first failed), or burst (a burst worker's call).
+Search gl2_llm_route:burst to see what burst carried.
+
+Why burst is worth having, and how to size with it: on the standard
+Python build every resident worker adds CPU to every alert, even
+when it has no LLM work (see FREE-THREADED PYTHON). Burst workers
+exist only while there is LLM work to wait on, and a worker waiting
+on the LLM costs almost nothing. In our 1000x load tests (about 23–24
+thousand alerts a minute, cloud models) 20 resident workers plus
+burst used 36% of one CPU core, 50 plus burst 49%, and 260 resident
+workers with burst off about 99%. So on cloud, size the resident
+workers (Max Workers) for your average load and let burst carry the
+peaks — see HOW TO SIZE WORKERS FOR YOUR DEPLOYMENT. In our testing,
+sizing this way lowered peak CPU by as much as 20% (the figures above
+are hourly averages). On the standard
+build, keep Max Workers plus burst capacity at or below 260 (the limit
+measured on a consumer Zen 5 CPU; slower cores reach it sooner).
+
+------------------------------------------------------------
+LONGER TIMEOUT FOR HIGH-SEVERITY ALERTS
+------------------------------------------------------------
+
+With qos.high_severity_extra_timeout on, alerts at rule level 10 and
+above get qos.high_severity_extra_timeout_s extra seconds (default
+15, up to 300) on every endpoint's timeout. Failover usually answers
+in a few seconds, so this only helps if you would rather wait longer
+for your primary model's answer on the alerts that matter most. There
+is no per-alert log line; a call that still times out logs "Timed out
+after Ns" with the extended value.
+
+------------------------------------------------------------
+ALERTS CAN BE PROCESSED OUT OF ORDER
+------------------------------------------------------------
+
+jrSOCtriage can triage, ship and email alerts in a different order
+from the one they arrived in. That happens whenever more than one
+alert is in flight: several workers, failover, burst mode (a burst
+call to a fast cloud model can finish before an earlier alert still
+waiting on a slow local model), or an alert waiting for an endpoint
+slot being overtaken (slots are not first-come-first-served). This is
+not new in 1.2 — any Max Workers above 1 already did it — but burst
+mode makes it routine.
+
+For timeline investigations, sort by the Wazuh event time — the
+Graylog message timestamp, which jrSOCtriage sets from the Wazuh
+alert — not by when the verdict arrived. The order of shipping,
+last_shipped_at, jrsoc_process_time_s and the order of notification
+emails do not show the order of events. If a Wazuh timestamp is
+missing or can't be parsed, the Graylog timestamp falls back to the
+ship time; wazuh_first_seen always holds the Wazuh value.
+
+============================================================
+FREE-THREADED PYTHON (GIL LIMIT ON WORKERS)
+============================================================
+
+The pipeline runs one thread per worker. On the standard Python
+build, every worker thread adds overhead to every alert, because
+threads take turns on a single lock (the GIL) and every handoff costs
+time. The overhead grows with the number of threads — though not in
+proportion — and all of it has to fit within one CPU core, however
+many cores the machine has. Workers waiting on the LLM cost almost
+nothing; idle workers are what add the overhead. At very high worker
+counts, or on processors with many slower cores, that one core runs
+out. The free-threaded build of Python (3.14t) removes the lock and
+spreads the work across cores. It is the same jrSOCtriage code — only
+the interpreter in the pipeline's unit file changes.
+
+Measured on a current desktop-class CPU (AMD Zen 5), at about 20–27
+thousand alerts a minute with no LLM calls in flight, the overhead
+came to about 0.85 ms per alert with 20 resident workers, 1.25 ms
+with 50 and 2.55 ms with 260. CPUs with similar single-core
+performance should land near the same figures; slower cores reach the
+limit sooner.
+
+Use the standard build unless one of these applies:
+
+  - You need more than 260 workers. Count Max Workers plus burst
+    capacity, because that is how many workers a surge can bring up.
+    How many workers you need depends on LLM response time as well as
+    alert volume — each worker waits out its call — so the same alert
+    rate needs fewer workers on a faster model. The 260-worker test
+    used a slow one: GPT-6 Luna with default reasoning, mean 8.2 s per
+    call.
+    (260 was measured on a consumer Zen 5 CPU at about 23–24
+    thousand alerts a minute — about 34 million a day; slower cores
+    reach the limit sooner; at much higher input the limit is lower, at
+    lower input higher, because the pipeline's own work and the
+    thread overhead come out of the same core.)
+  - The pipeline is reaching 100% of one CPU core. Check during a busy
+    period with
+      top -p $(systemctl show -p MainPID --value jrsoctriage)
+    and watch %CPU (100% = one full core). This check works on any
+    hardware.
+
+Headroom is the first reason: a core at 100% has nothing left for a
+surge, and the next storm becomes backlog. Running one core near 100%
+around the clock also keeps it in its highest boost state (maximum
+clock and voltage). Spreading the same work across cores with the
+free-threaded build runs each core cooler and at lower voltage, which
+is easier on the hardware over time, especially on desktop CPUs,
+which aren't built for constant full load the way server chips are.
+In a VM, 100% may not mean 100%: a virtual CPU is scheduled by the
+host, may share a physical core with other guests or be one half of
+a hyperthreaded core, and the guest's CPU figures may not show the
+time it spent waiting. (On the VM our figures come from, one host
+core fully busy reads as roughly 150–170%.) Know your system.
+
+The free-threaded build doesn't make small pools faster: below that
+point the standard build uses the same or slightly less CPU. It also
+uses more memory (up to about 1.9 GB at 220 workers in our testing).
+The pipeline's own locks (queues, dedup, statistics) still serialize
+some work on either build, and it only helps as far as there are
+cores. Installing it: see freethreaded_python.md.
+
+Two consequences for sizing on the standard build:
+
+  - CPU per alert is not a fixed number. At very low alert volume the
+    fixed costs (polling, worker wake-ups, the log and flush threads)
+    are shared over few alerts, so milliseconds per alert look high;
+    at medium volume with a small pool they are low; with a large
+    resident pool they rise again with the thread count. A ms-per-
+    alert figure is only valid at the volume and worker count it was
+    measured at.
+  - More workers than you need can lower the alerts per second one
+    core can handle, because idle resident workers add overhead to
+    every alert. Size resident workers for the average load and let
+    burst mode carry the peaks (see QUALITY OF SERVICE).
+
+============================================================
 DEDUP_SILENCE_SECONDS — THE DOMINANT TUNING VARIABLE
 ============================================================
 
@@ -3110,20 +3509,23 @@ What deduplication does: when the same Wazuh rule fires repeatedly
 on the same host in a short span — the same login failure, the same
 file-integrity event, the same scanner hit, over and over —
 jrSOCtriage does not treat each repeat as a new thing to enrich and
-send to the LLM. Instead, the first occurrence opens a dedup
-"window," and every subsequent matching alert (same rule ID + same
-host) that arrives while the window is open is folded into that one
-record rather than processed separately. When the window closes,
-that single deduplicated record carries a count of how many raw
-alerts it represented. The effect is that a burst of 500 identical
-alerts becomes one LLM call and one operator-visible record, while
-still preserving the fact that it fired 500 times. This is what
+send to the LLM. The first occurrence is triaged and shipped at once
+and opens a dedup "window." Every later matching alert (same rule ID
++ same host) that arrives while the window is open is not triaged or
+shipped; it is only counted. Nothing is sent when the window ends:
+the count goes to jrSOCtriage's database, where it feeds the
+frequency baseline that later triages of the same rule and host see.
+The effect is that a burst of 500 identical alerts that starts and
+stops inside one window becomes one LLM call and one
+operator-visible record, and the 500 are still counted. This is what
 keeps repeat-fire noise (which is most of the raw volume in a
 typical environment) from flooding the LLM stage and the operator.
 
-dedup_silence_seconds is the length of that window — how long
-jrSOCtriage keeps folding new same-rule+same-host alerts into an
-existing record before it considers the burst "over."
+dedup_silence_seconds is the length of that window, timed from the
+first occurrence. Repeats do not extend it. A burst that lasts longer
+than the window is triaged again once per window: when the window
+ends, the next occurrence is triaged as a new alert (with an
+up-to-date frequency baseline) and opens a new window.
 
 After Wazuh-side filtering, dedup_silence_seconds is the single
 most powerful knob for controlling jrSOCtriage's LLM call volume.
@@ -3147,7 +3549,7 @@ anything:
      informational chatter to jrSOCtriage in the first place.
 
   2. dedup_silence_seconds (this knob). Same-rule+same-host events
-     within the window collapse into one record. This is the
+     within the window are triaged once. This is the
      dominant lever for repeat-fire patterns: domain controller
      login storms, AppArmor Docker audit events, port-scan-induced
      Suricata cascades, vulnerability-scanner CVE-per-package
@@ -3504,8 +3906,9 @@ Large SMB (~30× home lab raw volume, ~900,000 raw alerts/day):
   raise max_batch_size to 5,000-10,000 AND/OR shorten
   poll_interval_seconds to 5 seconds. This is roughly the original
   design-target volume, and sustained load testing has since run the
-  full pipeline clean far above it — up to ~29.8M/day in level-6 mode
-  and ~6.8–7.2M/day in escalate-everything mode — so the pipeline
+  full pipeline clean far above it — ~34M/day in the 1.2 tests
+  (minimum rule level 5), and ~6.8–7.2M/day in 1.1
+  escalate-everything mode — so the pipeline
   itself handles this scale comfortably; batch sizing and poll
   interval are the knobs that have to be tuned correctly to reach it.
 
@@ -3518,7 +3921,7 @@ Very high volume (100× home lab, ~3,000,000 raw alerts/day):
   math would suggest, which is exactly the point this whole section
   makes: burst behavior, not average rate, sets the required batch
   size. Later load testing ran the full pipeline clean well past this
-  volume (up to ~29.8M/day in level-6 mode), so the pipeline handles
+  volume (~34M/day in the 1.2 tests), so the pipeline handles
   this scale with room to spare. At this scale: set max_batch_size in
   the tens of thousands (25,000 was the tested zero-drop value here),
   shorten poll_interval_seconds to ~5 seconds, and provision LLM
@@ -3527,8 +3930,9 @@ Very high volume (100× home lab, ~3,000,000 raw alerts/day):
   ~30.9M/day stress test); the optional in-memory setup in the RAM-disk
   section can lower disk wear further if you want it. The v2.0
   PostgreSQL roadmap makes very large multi-tenant installs lighter to
-  operate, but v1.0 is not ruled out at this volume — it was tested
-  there.
+  operate, but a single install is not ruled out at this volume — it
+  was tested there, and 1.2's 1000x load tests ran at about 34
+  million alerts a day.
 
 ------------------------------------------------------------
 BATCH SIZE vs POLL INTERVAL: WHICH KNOB TO TURN
@@ -3706,8 +4110,8 @@ TUNING WORKFLOW
 
 6. If you cannot reach 0% cap-hit rate even with very large
    batch sizes (10,000+) and short poll intervals (5 seconds),
-   your raw alert volume has outgrown what v1.0 single-process
-   ingest can absorb. Filter more aggressively at the Wazuh layer
+   your raw alert volume has outgrown what single-process ingest
+   can absorb. Filter more aggressively at the Wazuh layer
    to reduce what reaches jrSOCtriage, and watch the v2.0
    (multi-host worker pool) roadmap, which addresses this
    directly.
@@ -4195,6 +4599,44 @@ model (see the Qwen4 entry below). This section explains what we
 have tested and what we recommend.
 
 ------------------------------------------------------------
+RECOMMENDATIONS (1.2, December 2026)
+------------------------------------------------------------
+
+Which model depends on your situation:
+
+  Local, best investigation: Qwen4-35B-A3B UD-Q3_K_XL on a 24 GB
+    card with thinking ON. Its MISSING INFO commands are the most
+    useful we have measured. This is what we run in our own lab.
+  Local, faster: the same model and card with thinking OFF. About
+    twice as fast (p50 3.7 s vs ~7.4 s) and defensible at sorting
+    alerts into NOTIFY / NOTE / SUPPRESS; its investigation commands
+    are weaker (about half useful). Our recommendation for most
+    local deployments.
+  16 GB card: Qwen4 UD-IQ2_XS on a fast 16 GB card needs thinking
+    ON. With thinking off the 2-bit quant failed our quality check.
+    GPU inflation has made dedicated cards more expensive; the 2-bit
+    quant is what lets cheaper fast 16 GB cards such as the RTX 5070
+    Ti do the job (tested on an RTX 5080; the 5070 Ti has the same
+    16 GB and similar memory bandwidth, untested here). With thinking
+    on, a call takes about 5.9 s median on the 5080, against about
+    3.7 s for the 3090's 3-bit quant with thinking off — so two fast
+    16 GB cards in round robin handle about the same alerts per
+    minute as one RTX 3090.
+  Cloud: GPT-6 Luna with reasoning OFF (jrSOCtriage's default for
+    Luna since 1.2). Good sorting, and the best instructions after
+    local Qwen4 with thinking on.
+  Cloud, very high volume: Claude Haiku 5.5 with thinking OFF (the
+    default since 1.2) sorts alerts quickly and has the tightest
+    slow tail of the cloud models we measured, so it needs the fewest
+    workers — but its investigation commands are often misleading.
+  Not recommended: Claude Haiku 5.5 with thinking ON — it marked
+    about a third of its calls NOTE (and 8% NOTIFY). Gemini (3.5
+    Flash-Lite failed; 3.8 Flash is marginal and slow). See TESTED
+    AND NOT RECOMMENDED.
+
+The test results behind these are under THINKING / REASONING below.
+
+------------------------------------------------------------
 TESTED AND RECOMMENDED
 ------------------------------------------------------------
 
@@ -4250,7 +4692,14 @@ PRIMARY (LOCAL) — RECOMMENDED:
   24 GB card as primary; IQ2_XS on a fast 16 GB card is a sound
   primary for a 16 GB-only deployment, a fallback card, or a second
   round-robin endpoint, ideally with cloud fallback behind it to
-  catch the runaway calls.
+  catch the runaway calls. These results are with thinking on (the
+  model's default). In 1.2 testing the 2-bit quant failed with
+  thinking off, so keep thinking On for IQ2_XS. The 3-bit quant with
+  thinking off was defensible and about twice as fast (see THINKING
+  / REASONING). In a replay of the same alerts, the 2-bit quant with
+  thinking on gave more useful investigation commands than gemma4
+  on a 24 GB card (22 of 29 useful) — 16 GB cards aren't just a
+  fallback.
 
   Verdict text is longer than gemma4's: Qwen4 answers typically run
   1,000-2,500 characters (up to ~3,200 on hard alerts), mostly
@@ -4539,31 +4988,46 @@ FALLBACK (CLOUD):
       of GPT-4.1 mini, local gemma4:26b, and Gemini 3 Flash Preview
       — more thorough, more actionable output (it even edges out the
       local daily-driver gemma4 on actionable depth). Choose Haiku
-      when triage-output quality is the priority; choose GPT-4o mini
-      when cost is.
+      when triage-output quality is the priority.
 
     - GPT-4.1 mini (gpt-4.1-mini, OpenAI API)
-      Validated. Fast few-second endpoint — clean current sample
-      ~2.1s median, 2.2s mean (max 3.7s, 15 calls). (An earlier
-      ~3.1s figure was from an OpenAI service-degradation period;
-      the ~2.1s median is the clean number.) Tier 1 ceilings: 500
+      Validated in 1.1 — no longer recommended. Slightly better
+      than GPT-4o mini at sorting alerts and at instructions, and
+      slightly slower (1.1 clean sample: ~2.1s median, 2.2s mean,
+      max 3.7s, 15 calls). Like GPT-4o mini, it has had days when
+      calls suddenly take about twice as long, all day, for days on
+      end, so its speed can't be relied on. Tier 1 ceilings: 500
       RPM, 200,000 TPM. OpenAI's paid tier auto-tiers upward with
       sustained usage, meaning 500 RPM is a floor that grows
       automatically rather than a ceiling that requires explicit
       upgrade request.
 
-    - GPT-4o mini (gpt-4o-mini, OpenAI API) — RECOMMENDED DEFAULT
-      Validated. Same speed as GPT-4.1 mini (both ~2.1-2.2s median,
-      confirmed head-to-head in clean current samples) and same
-      triage quality, at markedly lower cost — measured ~$0.0007/
-      call vs GPT-4.1-mini's ~$0.0023 (its token pricing $0.15/1M
-      input, $0.60/1M output is roughly 0.375× GPT-4.1-mini's, well
-      under half). The sensible default cloud endpoint for essentially
-      all deployments. 128k context, 16k max output — ample for
-      jrSOCtriage's prompts and verdicts. Shares OpenAI's Tier 1
-      ceilings (500 RPM, 200,000 TPM, auto-tiering upward).
+    - GPT-4o mini (gpt-4o-mini, OpenAI API)
+      Validated in 1.1, when it was the recommended default — no
+      longer recommended. Its speed is no longer consistent: it has
+      had days when calls suddenly take about twice as long, all
+      day, for days on end, so it can't be relied on to be
+      consistently fast any more. On fast days or slow, its
+      investigation commands are not good. It was faster than
+      GPT-4.1 mini, which was slightly better at sorting and
+      instructions. In our experience — not measured — it marks
+      slightly too many alerts NOTIFY and slightly too few NOTE. It still sorts alerts and
+      is cheap per call (measured ~$0.0007/call in 1.1; $0.15/1M
+      input, $0.60/1M output as of mid-2026), but GPT-6 Luna with
+      reasoning off is now as fast at the median with better
+      instructions. 128k context, 16k max output. Shares OpenAI's
+      Tier 1 ceilings (500 RPM, 200,000 TPM, auto-tiering upward).
 
-    - GPT-6 Luna (gpt-6-luna, OpenAI API)
+    - GPT-6 Luna (gpt-6-luna, OpenAI API) — RECOMMENDED (1.2), with
+      reasoning off
+      1.2 update: with reasoning off (jrSOCtriage's default for Luna
+      since 1.2), a 21h43m run of 2,209 calls measured p50 1.8 s,
+      p95 3.9 s, p99 9.2 s, NOTE 4.4%, and its investigation
+      commands were the most useful of the cloud models tested,
+      second only to local Qwen4 with thinking on (see THINKING /
+      REASONING). The notes below are from the first validation, at
+      Luna's default reasoning; its commands were not scored then,
+      and the main finding was that it was more NOTE-prone.
       Validated (December 2026). Ran as this lab's endpoint for a
       full day (~1,800 calls) with 1 call over 30 seconds (~0.06%,
       similar to Qwen4 Q3 on the RTX 3090), producing clean,
@@ -4574,29 +5038,34 @@ FALLBACK (CLOUD):
       nevertheless ~$0.000814 per uncached call, about 16% MORE
       than GPT-4o mini's ~$0.0007: a lower list price does not
       guarantee a lower per-call bill, so plan from measured
-      per-call cost. Cached input is billed at a tenth of the input
-      rate, so calls that reuse a cached prompt prefix cost less
-      than the uncached figure. 1M+ token context.
-      Latency: routine calls run in the same ~2-second range as
-      GPT-4o mini, but harder alerts have a much longer tail and can
-      occasionally exceed 30 seconds (1 in ~1,800 in this project's
-      testing) — so give this endpoint a timeout above 30s
+      per-call cost. (Measured with its default reasoning; with
+      reasoning off it is probably 15–30% lower — an estimate, not
+      yet measured.)
+      Cached input is billed at a tenth of the input rate, but
+      jrSOCtriage's prompts never hit the cache, so plan on the
+      uncached figure. 1M+ token context.
+      Latency (default reasoning): routine calls run in the same
+      ~2-second range as GPT-4o mini, but harder alerts have a much
+      longer tail and can occasionally exceed 30 seconds (1 in
+      ~1,800 in this project's testing). With reasoning off (the 1.2
+      default) no call has reached our 35-second timeout. Give this
+      endpoint a timeout above 30s
       and measure its distribution on your own traffic (see SETTING
       THE PER-ENDPOINT CALL TIMEOUT). Observed
       behaviour: somewhat more NOTE-prone than the other models
       here — it flags more "worth fixing eventually" items — so
       expect a slightly larger NOTE queue. As the fallback behind a
-      local model, the choice between Luna and GPT-4o mini depends
-      on what you prioritize: Luna for triage quality, GPT-4o mini
-      for responsiveness (~2s even on hard alerts). For high-volume
-      cloud-primary deployments GPT-4o mini remains the preferred
-      endpoint (cheaper per call and far more consistent latency).
+      local model, Luna is the 1.2 recommendation (with reasoning
+      off). For the highest-volume cloud-primary deployments, Claude
+      Haiku 5.5 with thinking off has the tightest slow tail.
       Check the pricing page before relying on these figures; cloud
       prices change.
 
     - Gemini 3 Flash Preview (gemini-3-flash-preview, Gemini API)
-      Validated. Currently the most reliable Gemini option in
-      the validated set. Tier 1 RPM ceiling: ~150 (observed in
+      Validated in 1.1 testing. In our 1.2 quality checks Gemini 3.8
+      Flash was only usable in a pinch and Gemini 3.5 Flash-Lite
+      failed — see TESTED AND NOT RECOMMENDED. Was the
+      most reliable Gemini option in the 1.1 validated set. Tier 1 RPM ceiling: ~150 (observed in
       production via 429 responses; Google does not expose
       ratelimit headers in API responses). Preview models can
       have behavior changes between revisions.
@@ -4625,30 +5094,54 @@ FALLBACK (CLOUD):
       inconsistent for the multi-source synthesis triage requires
       (correlating host inventory, alert content, and network
       evidence into a defensible verdict). The nano tier sits below
-      the quality floor for this task. If you want the cheapest
-      OpenAI option that IS validated, use GPT-4o mini — do not drop
-      to nano to save further; the cost saving is small and the
-      triage quality is not acceptable.
+      the quality floor for this task. Don't drop to nano to save
+      cost; the saving is small and the triage quality is not
+      acceptable.
 
-  All six "recommended" cloud models (Haiku 4.5, GPT-4.1 mini,
-  GPT-4o mini, GPT-6 Luna, Gemini 3 Flash Preview, GPT-4o) produce
-  triage quality consistent with what the project needs. Pick
-  whichever your team already has API access to or whichever pricing
-  structure you prefer. GPT-4o mini is the recommended default, and
-  the preferred endpoint for high-volume production: lowest measured
-  per-call cost and consistent ~2s latency. GPT-6 Luna is the newer
-  option and a good fallback behind a local model when quality
-  matters more than responsiveness — slightly more expensive per
-  call; routine calls are ~2s like 4o mini, but harder alerts have
-  a much longer tail (rarely over 30s — 1 in ~1,800 calls tested). Older low-cost models get retired over time; if GPT-4o mini
-  is deprecated, GPT-6 Luna is the validated replacement. Cost
+  The 1.1-era validated cloud models (Haiku 4.5, GPT-4.1 mini,
+  GPT-4o mini, GPT-6 Luna, Gemini 3 Flash Preview, GPT-4o) produced
+  triage quality consistent with what the project needs at the time.
+  For 1.2 our cloud recommendation is GPT-6 Luna with reasoning off
+  — as fast at the median as GPT-4o mini was, with better
+  instructions (see RECOMMENDATIONS at the top of this section).
+  Claude Haiku 5.5 with thinking off is the high-volume option.
+  GPT-4o mini is no longer recommended: its speed is no longer
+  consistent from day to day, and its investigation commands are
+  not good. Cost
   figures elsewhere in this section are anchored to GPT-4.1-mini
-  (measured $0.0023/call) with GPT-4o mini as the cheaper validated
-  option (~$0.0007/call) and GPT-6 Luna close behind (~$0.000814/
-  uncached call); other models will land in similar territory but
-  check your specific provider's pricing.
+  (measured $0.0023/call) and GPT-4o mini (~$0.0007/call) — both
+  measured in summer 2026, and prices may not be current — and GPT-6
+  Luna (~$0.000814/uncached call, December 2026, with full reasoning;
+  probably 15–30% lower with reasoning off, not yet measured); other
+  models will land in similar territory but check your specific
+  provider's pricing.
 
 NOT RECOMMENDED:
+
+  - Claude Haiku 5.5 with thinking ON (its default before 1.2),
+    tested December 2026. It marked about a third of its calls NOTE
+    and 8% NOTIFY (100 calls) — a to-do list nobody can keep up
+    with. With thinking OFF (jrSOCtriage's default for Haiku 5.5
+    since 1.2) it is a recommended high-volume option.
+
+  - Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite), tested December
+    2026. The fastest model we measured (p50 ~1.0 s), but it
+    suppressed every alert in our replay set, including at least
+    five that should have been NOTEs.
+
+  - Gemini 3.8 Flash (gemini-3.8-flash), tested December 2026.
+    Marginal — use it only if you have to. Its thinking can't be
+    turned off, it was slow (replay median 7.5 s, up to 23 s) and
+    it suppressed two alerts that needed a human look (a change to
+    a laptop's SAM registry hive and an administrator logon with no
+    source on a domain controller). Its commands were good when it
+    gave them, but it gave few. Both Gemini models tend to accept a
+    plausible benign explanation as confirmed.
+
+  - Qwen4-35B-A3B UD-IQ2_XS (2-bit) with thinking OFF. The 2-bit
+    quant needs thinking on: with it off, it suppressed domain
+    administrator console unlocks that the site's admin note did not
+    cover and misread them as system activity.
 
   - phi-4 14B (any quantization). Ignores host inventory notes;
     reasoning often addresses the wrong question entirely; generic
@@ -4662,8 +5155,7 @@ NOT RECOMMENDED:
     OpenAI nano model produced output of high enough quality for
     reliable triage — reasoning too shallow and inconsistent for
     the multi-source synthesis triage requires. Below the quality
-    floor for this task; use GPT-4o mini (the cheapest validated
-    OpenAI option) instead of dropping to nano.
+    floor for this task.
 
   - Any model accessed through a free or cheap-tier cloud API
     where the API silently truncates prompts (e.g., gemma4:31b
@@ -4809,8 +5301,10 @@ Given:
         Your F depends on how aggressively your rules.json suppresses
         chatty rules. Measure it once your deployment is running by
         comparing records-produced to LLM-calls-actually-made.
-  T = average LLM response time in seconds (measured from your
-      journald logs, or use the table below as a starting estimate)
+  T = the p95 LLM response time in seconds — 95% of calls finish
+      within it (measured from your own journal, see MEASURING YOUR
+      OWN RESPONSE TIMES below, or use the table below as a starting
+      estimate)
 
 Compute:
   1. Records_per_day          = R / D
@@ -4818,73 +5312,168 @@ Compute:
   3. Sustained_calls_per_min  = LLM_calls_per_day / 1440
   4. Calls_per_min_per_worker = 60 / T
   5. Sustained_workers        = Sustained_calls_per_min / Calls_per_min_per_worker
-  6. Workers_with_headroom    = Sustained_workers * 1.40 (round up to next integer)
+  6. Workers_with_headroom    = Sustained_workers * 1.05
+  7. Workers                  = Workers_with_headroom * 1.30, rounded up
 
-The 1.40 multiplier sizes total worker capacity to 1.40x the
-projected per-minute volume. This isn't arbitrary: it's chosen
-so that the 40% reserve absorbs the gap between mean response
-time and p95 response time, which is what determines whether
-the pipeline keeps up during sustained-rate alert surges.
+Steps 4–7 in one line:
 
-Concretely from this project's earlier parallel-4 production data:
-mean response time was 11.4s, p95 was 16.6s. p95 is ~34% slower
-than mean, which means per-worker capacity drops by roughly that
-much when sustained traffic happens to land in the upper tail.
-Sizing workers at 1.40x mean-capacity (40% reserve) covers the 34%
-p95 drop with 6 percentage points of extra cushion. The 1.40×
-multiplier is appropriate guidance regardless of parallel setting;
-pull your own mean and p95 from journald to refine for your specific
-deployment. If your own mean-to-p95 gap is wider than 34% (say,
-50%+), bump the multiplier accordingly. Pull p95 from journald with
-the same grep pattern that pulls mean, but use the sort + awk
-approach from the validation section of these docs to get the 95th
-percentile sample.
+  workers = LLM calls per second × p95 (seconds) × 1.05 × 1.30,
+            rounded up
+
+What each part does:
+
+  - LLM calls per second × p95: a worker handles one call at a time,
+    so this is how many workers are busy at once when calls run as
+    slow as the p95 (the time 95% of calls finish within).
+  - × 1.05: a small cushion for the calls slower than the p95.
+  - × 1.30: 30% spare, so the normal ups and downs of your alert
+    rate never back the queue up or need burst mode.
+
+  Example: 2 LLM calls a second on GPT-6 Luna with reasoning off
+  (p95 3.9 s): 2 × 3.9 = 7.8 busy workers; × 1.05 = 8.2; × 1.30 =
+  10.6 → 11 workers.
+
+Why the p95 and not the average: when a run of slow calls comes
+along, every worker slows to that pace, and that is when the queue
+backs up. On current models the slow calls are much slower than the
+average — in our measurements the p95 was 1.5 to 2 times the mean,
+depending on the model and the day. So sizing on the average (1.x
+releases used the mean × 1.40) leaves too few workers.
 
 Round up to the next whole worker — a worker that's only 30%
 utilized on average is fine; what you cannot tolerate is being
 one worker short during a storm.
 
-WHY OVER-PROVISIONING WORKERS IS DELIBERATE, NOT WASTE:
+LOCAL VERSUS CLOUD:
 
-It is worth understanding what adding workers actually does,
-because the instinct to size workers to your *average* load is
-exactly wrong. Extra workers do NOT increase your average LLM
-calls per minute. Your average throughput is capped by your alert
-*arrival* rate — the pipeline cannot process escalations faster
-than they arrive, no matter how many workers are idle waiting.
-What extra workers increase is your *peak* capacity: the maximum
-calls per minute the pipeline can sustain when a burst of
-escalations lands at once.
+  Local (one GPU, max_concurrent 1): the GPU answers one call at a
+  time, so more workers than its max_concurrent just wait for the
+  slot. The formula tells you whether one card keeps up: if it gives
+  more workers than the card's slots, you need another card, a
+  faster model, or a cloud endpoint to take the overflow (burst
+  mode). Keep the card's average duty well below 100% — about 50%,
+  or 25% for comfortable headroom. Duty 25% leaves room for about 4×
+  the average LLM load, 50% about 2×. Crawling through a surge at
+  100% duty is slow to recover from. (Duty = LLM calls per day × mean
+  seconds per call / 86,400.)
 
-This is the whole point. In steady state, a single worker running
-at 30% utilization looks over-provisioned. But escalations do not
-arrive at a constant rate — they arrive in bursts (a storm, a
-scan, a host event fanning out across an inventory). When a burst
-hits, the alerts that exceed a single worker's per-minute capacity
-queue up and wait. With more workers, that same burst drains in
-parallel instead of serializing behind one worker. The extra
-workers sit idle most of the time and earn their keep in the
-minutes that matter — they are what keep the pipeline from falling
-behind during the exact events that most need timely triage.
+  Cloud: size the resident workers (Max Workers) for your average
+  load with the formula, and let burst mode carry the peaks — set
+  the cloud endpoint's max_concurrent so that Max Workers plus burst
+  capacity covers the formula at your peak rate. Extra workers cost
+  nothing in API fees, but on the standard Python build every
+  resident worker adds CPU to every alert, while burst workers exist
+  only while there is LLM work to wait on (see QUALITY OF SERVICE and
+  FREE-THREADED PYTHON). On the standard build keep Max Workers plus
+  burst capacity at or below 260 (measured on a consumer Zen 5 CPU;
+  slower cores reach the limit sooner).
 
-So running more workers than the average-load formula calls for
-is a deliberate design choice, not accidental over-provisioning.
-This project's own deployment does exactly this. The formula above
-gives you the floor for keeping up with average load; size above
-it for burst headroom, and treat the idle capacity as insurance
-rather than waste.
+  Worked example, cloud: average 5 LLM calls/s, peak 25 calls/s,
+  GPT-6 Luna with reasoning off at p95 3.9 s:
+    resident: 5 × 3.9 × 1.05 × 1.30 = 26.6 → 27 workers
+    at peak:  25 × 3.9 × 1.05 × 1.30 = 133.1 → 134 workers
+  So Max Workers 27, burst mode on, and the endpoint's max_concurrent
+  about 135 (burst capacity = max_concurrent − Max Workers, about
+  108). Check your provider's rate limit allows it.
+
+SIZING BURST MODE:
+
+Size the two pools separately — resident workers for the steady
+state plus some, burst capacity for the biggest surge plus some:
+
+  Max Workers     = average LLM calls per second × p95 × 1.05 × 1.30
+                    (the formula above, at your steady-state rate)
+  Burst capacity  = peak surge LLM calls per second × the burst
+                    target's p95 × 1.05 × 1.30, minus what the
+                    resident pool already covers
+
+Set the burst target's max_concurrent to match (see QUALITY OF
+SERVICE → How many: when the target also takes normal traffic, its
+max_concurrent must cover Max Workers plus the burst capacity).
+
+The peak surge rate: take the busiest minute from your own history.
+This prints the busiest minute in the last 7 days, counted from the
+"responded in" line every answered call writes (needs journal
+access — sudo, or the systemd-journal group):
+
+  journalctl -u jrsoctriage --since "7 days ago" -o short-iso | grep -F "responded in" | cut -c1-16 | uniq -c | sort -n | tail -1 | awk '{printf "busiest minute %s: %d LLM calls = %.2f calls/s\n", $2, $1, $1/60}'
+
+That counts answered calls, so if alerts were already backing up in
+that minute the real demand was higher — size above it.
+
+  Worked example, local card with cloud burst: the card handles the
+  steady state (Max Workers 2–4, as for any local endpoint), and the
+  busiest minute was 3 LLM calls a second. Burst goes to GPT-6 Luna
+  with reasoning off at p95 3.9 s:
+    burst: 3 × 3.9 × 1.05 × 1.30 = 16.0 → 16 burst workers
+  The cloud endpoint takes no normal traffic here, so its
+  max_concurrent is the burst capacity: 16. (The card's own share of
+  the surge, about one call every few seconds, is small enough to
+  leave out; leaving it out errs toward more capacity.)
+
+WHY HEADROOM IS DELIBERATE, NOT WASTE:
+
+Extra capacity does NOT increase your average LLM calls per minute.
+Your average throughput is capped by your alert *arrival* rate — the
+pipeline cannot process escalations faster than they arrive. What
+extra capacity increases is your *peak*: the maximum calls per
+minute the pipeline can sustain when a burst of escalations lands at
+once. Escalations arrive in bursts (a storm, a scan, a host event
+fanning out across an inventory); with enough capacity, a burst
+drains in parallel instead of serializing behind one worker. Since
+1.2, burst mode provides that peak capacity on demand on cloud
+endpoints, so it doesn't have to sit resident.
+
+MEASURING YOUR OWN RESPONSE TIMES:
+
+Response times for the cloud models have changed a lot over the
+past year, and they keep moving: providers change how much compute
+each tier gets. The figures in this document are dated measurements
+from our lab, not a promise. Measure your own:
+
+  - On a normal day, over at least 12 hours, so there are enough
+    calls for a real p95.
+  - Again when you change models, and from time to time — the numbers
+    drift with no change on your side.
+  - Size workers from the p95. In a load test the p95 matters even
+    more: one slow call is multiplied by every copy of it.
+
+Command (set N to the endpoint's name from config.json; it reads the
+"responded in" line written for every answered call, whatever the
+route; needs journal access — sudo, or the systemd-journal group):
+
+  N=Luna
+  journalctl -u jrsoctriage --since "24 hours ago" -o cat | grep -F "[$N] " | grep -oP 'responded in \K[\d.]+' | sort -n | awk 'function q(p, i){i=int(p*n+0.999999); if(i<1)i=1; if(i>n)i=n; return a[i]} {a[NR]=$1; s+=$1} END{n=NR; if(!n){print "no calls"; exit} m=s/n; printf "calls=%d mean=%.2fs p50=%.1f p95=%.1f p99=%.1f max=%.1f p95/mean=%.2f\n", n, m, q(.5), q(.95), q(.99), a[n], q(.95)/m}'
+
+  Output: calls=… mean=…s p50=… p95=… p99=… max=… p95/mean=…
 
 RESPONSE TIME STARTING ESTIMATES:
 
-These are mean response times observed in this project's lab.
-Pull your own numbers from journald as soon as your deployment
-has been running long enough to have data:
+Measured in this project's lab, at normal load, December 2026. Cloud
+figures drift — re-measure your own (see MEASURING YOUR OWN RESPONSE
+TIMES above) before relying on them.
 
-  sudo journalctl -u jrsoctriage --since "1 week ago" | \
-    grep "llm_caller:.*responded in" | \
-    awk '{for(i=1;i<=NF;i++) if($i=="in") print $(i+1)}' | \
-    sed 's/s$//' | \
-    awk '{sum+=$1; n++} END {print "mean:", sum/n, "n:", n}'
+  Endpoint (thinking)              Calls    p50     p95     p99
+  -------------------------------- -------- ------- ------- -------
+  GPT-6 Luna (reasoning off)       2,209    1.8s    3.9s    9.2s
+  Claude Haiku 5.5 (thinking off)  2,166    2.1s    3.3s    3.9s
+  Qwen4-35B-A3B UD-Q3_K_XL,
+    llama.cpp, RTX 3090 (off)      433      3.7s    4.5s    6.4s
+  Qwen4-35B-A3B UD-Q3_K_XL,
+    llama.cpp, RTX 3090 (on)       2,465    7.4s    12.7s   21s
+  Qwen4-35B-A3B UD-IQ2_XS,
+    llama.cpp, RTX 5080 (on)       1,294    5.9s    —       15.1s
+  Gemini 3.5 Flash-Lite (default)  11       1.0s    1.1s    —
+  Gemini 3.8 Flash (default)       17 (replay; median 7.5s, mean 10.9s)
+
+  Luna and Haiku: 21–22 hour runs. Qwen with thinking off: a 3h51m
+  run. The Gemini figures are minutes, not hours (both Gemini models
+  failed our quality checks — see MODEL SELECTION).
+
+Older figures (1.1 era, thinking at the model's default — cloud
+models have since slowed down, roughly doubling in our measurements,
+which is why 1.2 turns thinking off by default on Haiku 5.5 and
+Luna):
 
   Endpoint                Mean    Range observed     Calls/min/worker
   ----------------------- ------- ------------------ ----------------
@@ -4897,26 +5486,12 @@ has been running long enough to have data:
   Claude Haiku 4.5        ~4.5s   not range-tracked  ~13
   GPT-4.1 mini            ~2.1s   1.5 - 3.7s         ~19
   GPT-4o mini             ~2.2s   1.4 - 11.6s        ~19
-  Gemini 3 Flash Prev     measure your own           similar to gpt-4.1-mini in observed traffic
-  GPT-6 Luna              ~2s routine; long tail on hard alerts (1 of ~1,800 >30s)
+  GPT-6 Luna (default
+    reasoning)            5.2s    p95 10.2s, p99 12.5s (12 h)
 
-  GPT-4.1 mini and GPT-4o mini are the SAME SPEED at the median
-  (~2.1-2.2s), confirmed head-to-head in clean current samples
-  (4.1-mini: 15 calls, median 2.1s; 4o-mini: two 19-call samples,
-  median 2.0-2.2s). Use the MEDIAN, not the mean, at these sample
-  sizes — a single outlier drags the mean (one 4o-mini sample
-  caught an 11.6s outlier while its median stayed ~2.2s; another
-  4o-mini sample and the 4.1-mini sample maxed at 3.5-3.7s). The
-  tail-range differences are sample noise at n=15-19, not a real
-  speed gap. (An earlier ~3.1s 4.1-mini figure was from an OpenAI
-  service-degradation period — superseded by the ~2.1s clean median.)
-
-  GPT-4o mini is the recommended default cloud endpoint: same
-  median speed as GPT-4.1-mini, same triage quality, at under half
-  the per-token cost. No latency penalty for the cheaper model.
-  Cloud latency varies with provider conditions, so measure your
-  own endpoint over a representative window rather than trusting
-  any single quoted figure.
+  The GPT-4o mini and GPT-4.1 mini figures are from 1.1. Both have
+  since had days when calls take about twice as long, all day, for
+  days on end; measure before relying on them.
 
 The two Qwen4 rows come from a 25-hour round-robin run (n=1,298 and
 n=1,294) in which both cards received the identical alert stream at
@@ -5090,7 +5665,8 @@ WORKED EXAMPLE - HOME LAB (this project's actual configuration):
 
   R = 30,000 raw alerts/day (Wazuh dashboard count)
   D = 12.5 (measured lab dedup ratio at dedup_silence_seconds=240)
-  T = 15s (mean gemma4:26b response time via ollama)
+  T = 12.7s (p95, Qwen4-35B-A3B UD-Q3_K_XL with thinking on,
+             llama.cpp, RTX 3090)
 
   Two operating modes are shown side-by-side. The dedup step is the
   same; the F (filter pass-through) factor changes based on whether
@@ -5100,48 +5676,52 @@ WORKED EXAMPLE - HOME LAB (this project's actual configuration):
     1. Records_per_day          = 30,000 / 12.5  = 2,400
     2. LLM_calls_per_day        = 2,400 * 1.0    = 2,400
     3. Sustained_calls_per_min  = 2,400 / 1440   = 1.67
-    4. Calls_per_min_per_worker = 60 / 15        = 4.0
-    5. Sustained_workers        = 1.67 / 4.0     = 0.42
-    6. Workers_with_headroom    = 0.42 * 1.40    = 0.58 -> 1 worker
+    4. Calls_per_min_per_worker = 60 / 12.7      = 4.72
+    5. Sustained_workers        = 1.67 / 4.72    = 0.35
+    6. Workers_with_headroom    = 0.35 * 1.05    = 0.37
+    7. Workers                  = 0.37 * 1.30    = 0.48 -> 1 worker
 
   Level-6-plus-filters mode (F = 0.1, default operating mode):
     1. Records_per_day          = 30,000 / 12.5  = 2,400
     2. LLM_calls_per_day        = 2,400 * 0.1    = 240
     3. Sustained_calls_per_min  = 240 / 1440     = 0.17
-    4. Calls_per_min_per_worker = 60 / 15        = 4.0
-    5. Sustained_workers        = 0.17 / 4.0     = 0.04
-    6. Workers_with_headroom    = 0.04 * 1.40    = 0.06 -> 1 worker
+    4. Calls_per_min_per_worker = 60 / 12.7      = 4.72
+    5. Sustained_workers        = 0.17 / 4.72    = 0.036
+    6. Workers_with_headroom    = 0.036 * 1.05   = 0.038
+    7. Workers                  = 0.038 * 1.30   = 0.05 -> 1 worker
 
 The home-lab baseline runs comfortably on 1 worker with the local
-gemma4:26b endpoint in either mode. Escalate-everything mode is the
+Qwen4 endpoint in either mode. Escalate-everything mode is the
 deliberately-atypical configuration this project's home lab runs
 for development visibility; level-6-plus-filters mode is what most
-real deployments will use. With llama.cpp instead of ollama, T drops
-to ~11s, and with the current Qwen4-35B-A3B on llama.cpp T is ~8s —
-same one-worker conclusion in both modes, with more burst headroom
-inside that single worker.
+real deployments will use. With thinking off, T (p95) drops to about
+4.5s — same one-worker conclusion, with more headroom inside that
+single worker. The card's duty at escalate-everything: 2,400 calls
+× ~8 s mean / 86,400 ≈ 22% with thinking on.
 
 WORKED EXAMPLE - SMALL SMB (100-endpoint office):
 
   R = 200,000 raw alerts/day (estimate; verify against your Wazuh)
   D = 12.5 (assume similar tuning; verify against your dedup output)
-  T = 3.1s (GPT-4.1 mini, fastest validated cloud endpoint)
+  T = 3.9s (p95, GPT-6 Luna with reasoning off, December 2026)
 
   Escalate-everything mode (F = 1.0, atypical for SMB):
     1. Records_per_day          = 200,000 / 12.5 = 16,000
     2. LLM_calls_per_day        = 16,000 * 1.0   = 16,000
     3. Sustained_calls_per_min  = 16,000 / 1440  = 11.1
-    4. Calls_per_min_per_worker = 60 / 3.1       = 19.4
-    5. Sustained_workers        = 11.1 / 19.4    = 0.57
-    6. Workers_with_headroom    = 0.57 * 1.40    = 0.80 -> 1 worker
+    4. Calls_per_min_per_worker = 60 / 3.9       = 15.4
+    5. Sustained_workers        = 11.1 / 15.4    = 0.72
+    6. Workers_with_headroom    = 0.72 * 1.05    = 0.76
+    7. Workers                  = 0.76 * 1.30    = 0.98 -> 1 worker
 
   Level-6-plus-filters mode (F = 0.1, typical SMB):
     1. Records_per_day          = 200,000 / 12.5 = 16,000
     2. LLM_calls_per_day        = 16,000 * 0.1   = 1,600
     3. Sustained_calls_per_min  = 1,600 / 1440   = 1.11
-    4. Calls_per_min_per_worker = 60 / 3.1       = 19.4
-    5. Sustained_workers        = 1.11 / 19.4    = 0.057
-    6. Workers_with_headroom    = 0.057 * 1.40   = 0.08 -> 1 worker
+    4. Calls_per_min_per_worker = 60 / 3.9       = 15.4
+    5. Sustained_workers        = 1.11 / 15.4    = 0.072
+    6. Workers_with_headroom    = 0.072 * 1.05   = 0.076
+    7. Workers                  = 0.076 * 1.30   = 0.10 -> 1 worker
 
 Both modes fit inside 1 cloud worker against the OpenAI endpoint at
 Tier 1. Even though the math says 1 worker sustained, you want 2
@@ -5155,28 +5735,30 @@ WORKED EXAMPLE - LARGER SMB (300-endpoint office, busier):
 
   R = 500,000 raw alerts/day
   D = 12.5
-  T = 3.1s (gpt-4.1-mini)
+  T = 3.9s (p95, GPT-6 Luna with reasoning off)
 
   Escalate-everything mode (F = 1.0, atypical for SMB):
     1. Records_per_day          = 500,000 / 12.5 = 40,000
     2. LLM_calls_per_day        = 40,000 * 1.0   = 40,000
     3. Sustained_calls_per_min  = 40,000 / 1440  = 27.8
-    4. Calls_per_min_per_worker = 60 / 3.1       = 19.4
-    5. Sustained_workers        = 27.8 / 19.4    = 1.43
-    6. Workers_with_headroom    = 1.43 * 1.40    = 2.00 -> 2 workers
+    4. Calls_per_min_per_worker = 60 / 3.9       = 15.4
+    5. Sustained_workers        = 27.8 / 15.4    = 1.81
+    6. Workers_with_headroom    = 1.81 * 1.05    = 1.90
+    7. Workers                  = 1.90 * 1.30    = 2.46 -> 3 workers
 
   Level-6-plus-filters mode (F = 0.1, typical SMB):
     1. Records_per_day          = 500,000 / 12.5 = 40,000
     2. LLM_calls_per_day        = 40,000 * 0.1   = 4,000
     3. Sustained_calls_per_min  = 4,000 / 1440   = 2.78
-    4. Calls_per_min_per_worker = 60 / 3.1       = 19.4
-    5. Sustained_workers        = 2.78 / 19.4    = 0.14
-    6. Workers_with_headroom    = 0.14 * 1.40    = 0.20 -> 1 worker
+    4. Calls_per_min_per_worker = 60 / 3.9       = 15.4
+    5. Sustained_workers        = 2.78 / 15.4    = 0.18
+    6. Workers_with_headroom    = 0.18 * 1.05    = 0.19
+    7. Workers                  = 0.19 * 1.30    = 0.25 -> 1 worker
 
 In the typical filtered mode, 1-2 cloud workers handle this volume.
-Cross-check against rate-limit headroom: 2 workers * 19.4 calls/min
-= 38.8 RPM, well below OpenAI's 500 RPM Tier 1 ceiling. The
-escalate-everything case at this raw volume hits 2 workers but the
+Cross-check against rate-limit headroom: 3 workers * 15.4 calls/min
+= 46 RPM, well below OpenAI's 500 RPM Tier 1 ceiling. The
+escalate-everything case at this raw volume needs 3 workers but the
 mode itself is not realistic for a 300-endpoint office.
 
 COST REALITY CHECK — WHAT A DEPLOYMENT ACTUALLY COSTS
@@ -5198,11 +5780,14 @@ Two real measurements ground everything below:
     pace billed about $8 for the hour (~11,100 LLM calls), on
     gpt-4o-mini's ~$0.0007/call rate.
   - GPT-6 Luna (December 2026): ~$0.000814 per uncached call on the
-    same full-fat prompts, about 1.16x gpt-4o-mini.
+    same full-fat prompts, about 1.16x gpt-4o-mini — measured with its
+    default reasoning; probably 15–30% lower with reasoning off (the
+    1.2 default) — an estimate, not yet measured.
 
-gpt-4o-mini delivers comparable triage quality at roughly a third of
-GPT-4.1-mini's per-call cost, so it is the cost-sensible default and
-the basis for the table below.
+The table below was built on gpt-4o-mini's per-call rate, the 1.1
+default (roughly a third of GPT-4.1-mini's per-call cost), with
+GPT-6 Luna — the 1.2 recommendation — alongside. GPT-4o mini is no
+longer recommended: its speed is no longer consistent.
 
 
 CLOUD COST — level-6-plus-filters on gpt-4o-mini
@@ -5239,9 +5824,11 @@ that costs ~$2,300/year filtered on 4o-mini would cost roughly
 model the ~10x lands as hardware rather than a per-call bill (see the
 local-vs-cloud discussion below for how to compare the two).
 
-A caveat on all cloud figures: they assume current gpt-4o-mini pricing
-(~$0.0007/call as measured) and GPT-6 Luna pricing (~$0.000814/
-uncached call as measured). Cloud pricing and model availability are
+A caveat on all cloud figures: they assume gpt-4o-mini pricing as
+measured in mid-2026 (~$0.0007/call; prices may have changed since)
+and GPT-6 Luna pricing (~$0.000814/uncached call as measured in
+December 2026, with Luna's default reasoning — probably 15–30% lower
+with reasoning off; an estimate, not yet measured). Cloud pricing and model availability are
 outside your control — providers deprecate older low-cost models over
 time, and their replacements typically cost more. Treat this table as
 a current-pricing snapshot, not a fixed rate you can bank on for years.
@@ -5261,10 +5848,13 @@ your own numbers on the week you buy:
                          (table above; e.g. ~9,000 calls/day at 900k
                          raw is ~$2,300/year on gpt-4o-mini)
   Local cost           = the card's price that week
-                         + electricity (this lab measured ~1.1 Wh per
-                         triage on the RTX 3090, including the time the
-                         model sits loaded between calls; multiply by
-                         calls/day and your rate)
+                         + electricity (this lab measured ~0.85 Wh
+                         per triage on the RTX 3090 with Qwen4 3-bit,
+                         thinking off — 11-hour overnight run, Dec
+                         2026, 976 calls, 74 W average — including the
+                         time the model sits loaded between calls;
+                         ~1.1 Wh in an earlier run with thinking on.
+                         Multiply by calls/day and your rate)
   Payback (years)      = card price ÷ (cloud cost per year
                                        − local electricity per year)
 
@@ -5373,8 +5963,8 @@ you'd actually want to see — verify by sampling what gets dropped.
 PROVISIONING ABOVE THE MINIMUM: COST, RAM, AND SMOOTHNESS
 ---------------------------------------------------------
 
-The formula above gives you the minimum stable worker count plus
-a 40% reserve. That is a floor for correctness, not a target you
+The formula above gives you the minimum stable worker count, sized
+from the p95 plus a 30% margin. That is a floor for correctness, not a target you
 must hold exactly. Whether it is worth provisioning above that
 floor depends entirely on whether your LLM endpoint is local or
 cloud, because the two have opposite cost structures.
@@ -5389,7 +5979,16 @@ concurrently — the queue drains faster and cycle times stay even
 scales with worker count is RAM: each in-flight alert holds its
 enrichment state (Zeek rows, ntopng, Graylog context, the built
 prompt), and max in-flight is bounded at workers × 4, so peak
-memory grows roughly linearly with worker count.
+memory grows roughly linearly with worker count. Measured in 1.2
+load tests at about 23 thousand alerts a minute with no backlog: the
+service peaked at 0.58 GB with 20 resident workers and 0.84 GB with
+50. A backlog adds about 12–15 KB per waiting alert on top of that —
+see the memory question in faq.md. On a host shared with Wazuh,
+Graylog or a desktop, consider a MemoryMax= limit on
+jrsoctriage.service (in a systemd override) so that if memory runs
+out, the kernel stops jrSOCtriage rather than starving the others;
+the backlog is re-read from the alerts file on restart. Choose the
+limit from your own peak plus the backlog headroom above.
 
 LOCAL LLM ENDPOINT (SINGLE ENDPOINT) — a few workers help; do not
 over-provision.
@@ -5413,42 +6012,32 @@ GPU while consuming RAM, so there is little reason to provision far
 above the formula's minimum plus its built-in reserve.
 
 CLOUD LLM ENDPOINT — the minimum is a floor, not a target.
-A cloud endpoint (GPT-4.1-mini, Claude Haiku, Gemini Flash) has
-effectively unbounded concurrency at any volume this pipeline
-realistically produces. The endpoint is no longer the bottleneck;
-the worker pool and queue-drain rate are. Because the LLM-call
-count — and therefore the cloud bill — is invariant to worker
-count, a cloud operator is free to provision well above the
-formula's minimum. The only thing that grows is RAM, never the
-API spend. If log flow is uneven — bursty Triage: clusters,
-variable cycle_duration, an alert-processing-age that runs hot
-during sustained load — that is the signature of running near
-the queue-drain knee, and adding workers smooths it at no dollar
-cost. Provision upward until log flow is smooth.
+A cloud endpoint has effectively unbounded concurrency at any volume
+this pipeline realistically produces, up to your provider's rate
+limit. The endpoint is no longer the bottleneck; the worker pool and
+queue-drain rate are. Because the LLM-call count — and therefore the
+cloud bill — is invariant to worker count, extra workers cost nothing
+in API fees. They are not free, though: on the standard Python build
+every resident worker adds CPU to every alert (see FREE-THREADED
+PYTHON). Since 1.2 the recommended shape is a resident pool sized
+for your average load and burst mode for the peaks (see QUALITY OF
+SERVICE and the cloud example in HOW TO SIZE WORKERS). If log flow
+is uneven — bursty Triage: clusters, variable cycle_duration, an
+alert-processing-age that runs hot during sustained load — that is
+the signature of running near the queue-drain knee; burst mode, or
+a few more resident workers, smooths it at no dollar cost.
 
-THE UPPER BOUND ON CLOUD OVER-PROVISIONING.
-"Provision until smooth" is bounded by the database write path,
-not by cost or by available RAM. Every triaged alert performs a
-serialized SQLite write under a single writer lock. Past some
-worker count the serialized write path saturates: workers finish
-their LLM calls and then queue on the DB lock, so additional
-workers stop improving smoothness and only add RAM and lock
-contention. This is the same single-writer fsync ceiling
-described in the THROUGHPUT AND CONCURRENCY MODEL and SCALING
-CEILING sections above. From consumer-NVMe fsync benchmarks
-(the same ~5,200 fdatasync ops/sec figure those sections cite),
-that write path corresponds to a worker ceiling on the order of
-~100 workers on consumer NVMe — substantially lower on slower
-storage (SATA SSD, networked or overlay filesystems). This
-figure is derived from disk benchmarks and the v1.0 per-alert
-write profile; it has NOT been verified by pipeline load testing,
-and it will move — almost certainly downward — if the v1.3+
-durability roadmap changes per-alert fsync behavior. Treat it,
-like the throughput ladders above, as benchmark-derived guidance
-rather than a measured guarantee. In practice the useful cloud
-operating band is: at or above the formula minimum, provisioned
-upward until log flow is smooth, and well below the DB-write
-ceiling — a range most cloud deployments sit comfortably inside.
+THE UPPER BOUND ON CLOUD WORKERS.
+On the standard Python build the bound is the GIL: keep Max Workers
+plus burst capacity at or below 260, measured on a consumer Zen 5
+CPU at about 23–24 thousand alerts a minute (slower cores reach the
+limit sooner; see FREE-THREADED PYTHON). In the 1.2
+load tests, 260 resident workers held a whole hour at that rate
+with no lag, no lost alerts and no database bottleneck, at about one
+full CPU core. (The 1.x estimate of a database-write ceiling near
+~100 workers on consumer NVMe was derived from disk benchmarks and
+is superseded by these measurements.) Past 260, or if the pipeline
+reaches 100% of one core, use the free-threaded build.
 
 DEDUP EFFECTIVENESS DEPENDS ON SHALLOW QUEUE DEPTH.
 There is a second reason to provision above the minimum, separate
@@ -5535,12 +6124,13 @@ burst can transiently build a queue regardless of worker count or
 endpoint type, and a large enough burst can itself be the trigger
 that initiates the cascade rather than merely causing brief
 compression. This is inherent to a wall-clock silence window
-evaluated at processing time; it is a known v1.0 characteristic,
+evaluated at processing time; it is a known characteristic (still
+true in 1.2),
 not a defect, and is documented here so operators size for
 headroom rather than discover it under load. (A design that
 anchors the dedup check on alert arrival time rather than
 processing time would remove the effect entirely; this is noted
-on the forward roadmap and is deliberately not changed in v1.0 to
+on the forward roadmap and is deliberately not changed yet, to
 avoid altering a validated processing path.)
 
 -----------------------------------------------------------------------
@@ -5683,6 +6273,24 @@ triage to produce misleading verdicts:
     This is a gemma4 result; Qwen4-35B-A3B's Unsloth dynamic quants
     remain useful at Q3 and IQ2_XS (see TESTED AND RECOMMENDED).
 
+  - Qwen4-35B-A3B UD-IQ2_XS (2-bit) with thinking off (1.2 testing)
+    Failure mode: suppressed administrator console unlocks on a
+    domain controller that the site's admin note did not cover, and
+    read the unlocks as system-initiated. The 2-bit quant needs
+    thinking on; with thinking on it is a validated option.
+
+  - Gemini 3.5 Flash-Lite, thinking at its default (1.2 testing)
+    Failure mode: suppressed all 17 alerts in our replay set,
+    including at least five that should have been NOTEs.
+    Reasoning thin and repetitive.
+
+  - Gemini 3.8 Flash, thinking at its default (1.2 testing)
+    Marginal: suppressed a change to a laptop's SAM registry hive
+    ("HIGH" confidence, no check offered) and an administrator logon
+    with no source on a domain controller; slow (median 7.5 s, up to
+    23 s) because its thinking can't be turned off. Use only if you
+    have to.
+
 The common pattern: smaller models, and even larger models heavily
 quantized to fit on consumer hardware, produce confident-sounding
 wrong answers. Confident wrong answers are worse than no triage at
@@ -5729,29 +6337,36 @@ PRODUCTION (RECOMMENDED): Local primary + cloud fallback.
   Strategy: fallback
   Endpoint 1: Qwen4-35B-A3B on llama.cpp, local GPU, priority 1
               (UD-Q3_K_XL on 24GB; UD-IQ2_XS on a fast 16GB card),
-              timeout 45s, max concurrent 1
-  Endpoint 2: any validated cloud model, priority 2,
-              anonymize: true. Choose by priority:
-                responsiveness → gpt-4o-mini (consistent ~2s)
-                quality        → gpt-6-luna (~2s routine, long
-                                  tail on hard alerts; timeout
-                                  above 30s)
-              Others (claude-haiku-4-5-20251001, gpt-4.1-mini,
-              gemini-3-flash-preview, etc.) also work.
+              timeout 45s, max concurrent 1. Thinking: Off on the
+              24 GB card for speed, On for the best investigation;
+              always On for the 16 GB UD-IQ2_XS quant (see
+              RECOMMENDATIONS at the top of MODEL SELECTION).
+  Endpoint 2: gpt-6-luna with reasoning off (the 1.2 default for
+              Luna), priority 2, anonymize: true, timeout 35s.
+              claude-haiku-5-5 with thinking off also works and has
+              a tighter slow tail. gpt-4o-mini is no longer
+              recommended (its speed is no longer consistent).
+  Optional: burst mode on (QoS card), so alerts that back up behind
+              a slow local call go to the cloud endpoint during a
+              surge.
 
   With Qwen4 on an RTX 3090 at a 45s timeout, the cloud endpoint
   catches roughly 1-2 alerts per day at this lab's ~2,400 calls/day
   (more on the 16GB IQ2_XS quant, ~3-4/day, because of its
-  occasional runaway). At GPT-4o mini or GPT-6 Luna prices that is
-  around a dollar a year or less.
+  occasional runaway). At GPT-6 Luna or GPT-4o mini prices that is
+  around a dollar a year or less. With burst mode on, the cloud also
+  takes the overflow during surges; set a daily burst-call limit if
+  you want a ceiling on that.
 
-  Two local endpoints (two GPUs): use strategy round_robin with one
-  endpoint per llama-server, each at max concurrent 1, and the cloud
-  model as a lower-priority endpoint behind them. Round robin
-  alternates calls between the GPUs and fails over to the other
-  endpoints when a call fails, so the cards share load and cover
-  for each other. This project ran an RTX 3090 (Q3) and an RTX 5080
-  (IQ2_XS) this way for a full day with near-zero queueing.
+  Two local endpoints (two GPUs): use strategy round_robin_fallback
+  (Round Robin with Fallback, 1.2) with one endpoint per
+  llama-server, each at max concurrent 1, and the cloud model marked
+  rr_fallback ("Round-robin fallback" on its card). The GPUs
+  alternate calls and cover for each other; the cloud endpoint is
+  used only when both fail. (With plain round_robin, every enabled
+  endpoint — the cloud one included — is in the rotation.) This project ran an RTX 3090 (Q3) and an RTX 5080
+  (IQ2_XS) in plain round robin, without a cloud endpoint, for a full
+  day with near-zero queueing.
 
   If you run gemma4:26b instead, local engine choice is a real
   tradeoff. Pick based on operational priorities:
@@ -5886,6 +6501,113 @@ Tune your filters first and check your spend against your provider's
 billing before assuming a cost regime.
 
 ------------------------------------------------------------
+THINKING / REASONING (1.2)
+------------------------------------------------------------
+
+Many current models "think" (reason) before they answer. 1.2 adds an
+on/off control per endpoint: the "Extended thinking / reasoning"
+dropdown on each endpoint card, or "thinking" in config.json
+("disabled" = Off, "adaptive" = On). Off is faster and costs less —
+thinking is billed as output on cloud models — but what it does to
+the verdicts depends on the model, so this section gives what we
+measured.
+
+What jrSOCtriage sends:
+
+  Claude Haiku 5.5      Off by default since 1.2. Off sends
+                        thinking {"type": "disabled"}.
+  GPT-6 Luna            Off by default since 1.2. Off sends
+                        reasoning_effort "none".
+  Other Claude / OpenAI The model's own default unless you choose.
+                        The interface shows which models can turn
+                        thinking off, which always reason, and which
+                        don't reason at all.
+  llama.cpp             Off sends chat_template_kwargs
+                        {"enable_thinking": false}. Works only if the
+                        model's chat template reads it (Qwen4's does).
+  Ollama                Off sends "think": false. Model dependent.
+  Gemini                Nothing — no current Gemini model can turn
+                        thinking fully off.
+
+  The start-up log shows what each endpoint sends
+  ("[name] thinking: off (sends ...)"). Each "responded in" line shows
+  how much the model thought: thinking_tokens (Anthropic),
+  reasoning_tokens (OpenAI), reasoning_chars (llama.cpp) or
+  thinking_chars (Ollama) — 0 means Off took effect. Test endpoint on
+  the card shows the same for one made-up alert.
+
+  A cloud model that isn't on this release's supported list runs at
+  its own default; to send Off to it, tick "New model" (you are then
+  responsible for knowing what the model supports). Local models are
+  never checked — use Test endpoint to confirm Off took effect.
+
+What we measured (December 2026, this project's lab, the 1.2 prompt).
+Two kinds of check: live runs scored by hand, and a replay of the
+same 17 alerts (a set with several that genuinely need a human look,
+including an administrator logon with no source on a domain
+controller) through each model. Verdicts were scored right /
+defensible / wrong; every MISSING INFO command was scored useful /
+useless / misleading (a misleading command is worse than none).
+
+  Model (thinking)          p50 / p95   NOTE   Commands (useful /   Result
+                                               misleading of total)
+  ------------------------- ----------- ------ -------------------- ------------------
+  Qwen4 3-bit, 24 GB (on)   7.4/12.7 s  ~1.2%  22 / 4 of 29 *       best investigator
+  Qwen4 3-bit, 24 GB (off)  3.7/4.2 s   0.7%   12 / 3 of 23         defensible, 1 miss
+  Qwen4 2-bit, 16 GB (off)  2.8/3.3 s   —      —                    fails (needs on)
+  GPT-6 Luna (default)      —           more   not scored           NOTE-prone
+  GPT-6 Luna (off)          1.8/3.9 s   4.4%   15 / 2 of 26         2nd-best
+                                                                    investigator
+  Claude Haiku 5.5 (on)     —           ~33%   —                    over-escalates;
+                                                                    not recommended
+  Claude Haiku 5.5 (off)    2.1/3.3 s   ~1.6%  5 / 3 of 18          sorts well, weak
+                                                                    investigation
+  Gemini 3.8 Flash (on;     7.5 s med.  —      6 / 1 of 10          marginal
+    can't be turned off)
+  Gemini 3.5 Flash-Lite     1.0/1.1 s   —      none                 fails
+    (default)
+
+  * Commands for "Qwen4 (on)" are from the 2-bit quant with thinking
+    on, the configuration that produced the replay set's original
+    answers. NOTE rates and timings are from different days and
+    loads; small samples (the replay is 17 alerts). NOTE rates move
+    with how much is going on: Qwen4 3-bit (off) was 0.7% over a
+    quiet 11-hour night (976 calls) and 3.0% over an earlier 3h51m
+    run while network changes were being made.
+
+What the results say:
+
+  - Thinking off is not the same trade on every model. On Claude
+    Haiku 5.5, turning thinking off improved its sorting (with
+    thinking on it marked a third of alerts NOTE and 8% NOTIFY) but
+    hurt its investigation. On GPT-6 Luna, default reasoning was more
+    NOTE-prone; we didn't score its commands with reasoning on, so we
+    can't say whether turning it off changed its investigation. On Qwen4 3-bit it halved
+    the response time, kept the sorting defensible, and made the
+    commands weaker. On Qwen4 2-bit it broke the sorting.
+  - A run of correct SUPPRESS verdicts tells you little: most alerts
+    should be suppressed. What separates models is the alerts that
+    should be NOTE or NOTIFY. If you test a model yourself, replay a
+    known set of such alerts first, then run it live.
+  - The Gemini models were the least conservative we tested: they
+    treat a plausible benign explanation as confirmed and suppress.
+    Size and reasoning budget don't explain it — a 3-bit local Qwen4
+    with thinking off did better on the same alerts than Gemini 3.8
+    Flash spending thousands of thinking tokens per alert.
+
+NOTE rates differ by model. Local models (Gemma 4, Qwen) write few
+NOTEs; cloud models tend to find more to tell you about, so expect a
+longer to-do list after switching to one. In our testing, NOTE
+volume rose with model capability, from GPT-4o mini and Gemma 4
+(fewest), through Qwen, to the current cloud models (most). Within
+reason that's useful — a NOTE is "worth a look eventually", not an
+alarm — and in the first weeks a higher NOTE rate is a good audit of
+your context: most NOTEs point at a missing or out-of-date host
+note, rule note or site note, and the rate falls as the context
+fills in. Some models follow host notes very literally, so keep them
+current.
+
+------------------------------------------------------------
 THINKING-CAPABLE MODELS — THE TOKEN-BUDGET TRAP
 ------------------------------------------------------------
 
@@ -5987,7 +6709,7 @@ fill the budget, you will see a tight latency cluster around
 33-35 seconds for the affected calls. Clean responses will be
 distributed across the model's natural latency range.
 
-Per-engine handling in jrSOCtriage v1.0:
+Per-engine handling in jrSOCtriage 1.2:
 
   ollama:
     The shipped llm_caller.py deliberately omits `num_predict`
@@ -6008,16 +6730,18 @@ Per-engine handling in jrSOCtriage v1.0:
     consider raising max_tokens further.
 
   Cloud endpoints (Anthropic, OpenAI, Gemini):
-    All three providers' APIs treat output channels independently
-    at the API level — the `max_tokens` parameter applies to the
-    answer channel only, not the reasoning channel. The shipped
-    llm_caller.py uses `max_tokens=4096` for cloud endpoints as
-    defensive headroom; this does NOT have the channel-leak
-    issue because the API surfaces the channels separately. If
-    you are calling a thinking-capable cloud model with extended
-    thinking explicitly enabled (Claude extended-thinking, etc.),
-    refer to that provider's documentation for the reasoning-
-    budget parameter and set it independently from max_tokens.
+    The shipped llm_caller.py caps cloud output at 4096 tokens. The
+    providers return reasoning separately from the answer, so it
+    can't leak into the verdict text — but on current reasoning
+    models it counts against that same cap: on OpenAI models that
+    use max_completion_tokens (GPT-5, GPT-6, o-series), reasoning
+    and the answer share it, and on Claude 5.x thinking counts
+    toward max_tokens. A model that spends the whole budget
+    thinking returns no answer, and the call fails over (Anthropic
+    logs "no text block (stop_reason=max_tokens)"). Thinking Off
+    (1.2 — see THINKING / REASONING), the default for Claude Haiku
+    5.5 and GPT-6 Luna, avoids it. For Gemini, see Google's
+    documentation; jrSOCtriage sends no thinking setting there.
 
 For new engine adapters (future releases):
   Before merging a new local engine adapter, verify the following
@@ -6096,6 +6820,14 @@ llm.strategy
   →                 endpoints, so round robin also gives failover.
   → "fallback"    — use endpoints in priority order, only fall back
   →                 on failure.
+  → "round_robin_fallback" (1.2, "Round Robin with Fallback" in the
+  →                 interface) — rotate across the endpoints that do
+  →                 not have rr_fallback set; use the rr_fallback
+  →                 endpoints, in priority order, only when every
+  →                 endpoint in the rotation failed for that alert.
+  → The strategy chooses which endpoint a call tries first; it does
+  → not make calls wait for each other. See HOW WORKERS, MAX
+  → CONCURRENT AND STRATEGY FIT TOGETHER.
   → In both strategies a response that arrives but contains no
   → parseable VERDICT is recorded as FAILED and is NOT retried on
   → another endpoint in the current release.
@@ -6128,21 +6860,29 @@ llm.endpoints[].model
   →             started with; this field is a label for your logs.
   →             Use the model and quant, e.g.
   →             "Qwen4-35B-A3B-UD-Q3_K_XL"
-  → Gemini:     "gemini-2.5-flash"
-  →             "gemini-3-flash-preview"  (preview tier, less stable)
-  → OpenAI:     "gpt-4o"
+  → Gemini:     "gemini-3.8-flash"
+  →             "gemini-3.5-flash-lite"
+  →             (both tested — not recommended; see MODEL SELECTION)
+  → OpenAI:     "gpt-6-luna"     (recommended cloud model, reasoning
+  →                               off — see MODEL SELECTION)
   →             "gpt-4o-mini"
   →             "gpt-4.1-mini"
-  →             "gpt-6-luna"
-  → Anthropic:  "claude-haiku-4-5-20251001"  (recommended pinned)
+  →             "gpt-4o"
+  → Anthropic:  "claude-haiku-5-5"
+  →             "claude-haiku-4-5-20251001"  (pinned)
   →             "claude-haiku-4-5"           (alias, auto-updates)
   →             "claude-sonnet-4-5"          (also dated form available)
+  → In the web interface the Model field suggests the models this
+  → release knows, marks the ones tested with jrSOCtriage, and checks
+  → the name as you type. Any name can still be typed.
 
 llm.endpoints[].url
   → For Ollama/llama.cpp: base URL e.g. http://192.168.30.30:11434
   → (Ollama's default port) or http://192.168.30.30:8080 (the
   → --port used in the llama-server commands in this file).
-  → Not used for cloud endpoints (gemini/openai/anthropic).
+  → Not used for Gemini and Anthropic. OpenAI: leave empty for
+  → api.openai.com, or give the base URL of an OpenAI-compatible
+  → server (without /v1 — the pipeline adds /v1/chat/completions).
 
 llm.endpoints[].api_key
   → API key for cloud endpoints (gemini/openai/anthropic).
@@ -6156,24 +6896,58 @@ llm.endpoints[].timeout_seconds
   → How long to wait for a response before failing over. Default: 60.
   → Shown as TIMEOUT (SECONDS) in the interface. Reference values:
   → 45 for Qwen4-35B-A3B on llama.cpp, 30 for gemma4:26b. Most cloud
-  → endpoints rarely need >30s; GPT-6 Luna is an exception (routine
-  → calls ~2s, but a hard alert can occasionally exceed 30s), so set
-  → it higher. See SETTING THE PER-ENDPOINT CALL
+  → endpoints rarely need >30s. GPT-6 Luna with reasoning off (the
+  → 1.2 default) ran median ~1.8s, p99 9.2s in December 2026 and
+  → has never reached our 35s timeout; with reasoning on its slow
+  → tail is long and a hard alert can occasionally exceed 30s, so
+  → set it higher. See SETTING THE PER-ENDPOINT CALL
   → TIMEOUT for how to pick a value from your own latency data.
   → The clock starts once the call has a MAX CONCURRENT slot, so
   → waiting for a slot inside jrSOCtriage does not count; time
   → queued inside the LLM server does.
 
 llm.endpoints[].max_concurrent
-  → Max simultaneous calls to this endpoint.
-  → Set to 1 for local Ollama and llama.cpp (GPU can only run one at
-  → a time; match llama-server's --parallel 1).
-  → Set to 3-4 for cloud endpoints.
+  → The most calls to this endpoint at once — a cap, not a number of
+  → workers (see HOW WORKERS, MAX CONCURRENT AND STRATEGY FIT
+  → TOGETHER). Defaults since 1.2: 1 for local endpoints, 10 for
+  → cloud endpoints.
+  → Local Ollama and llama.cpp: match the server's parallel setting
+  → (llama-server --parallel, Ollama's parallel). We run 1. You can
+  → run 2 with max concurrent 2, but the GPU shares its time between
+  → the calls, so each takes about twice as long — raise the timeout
+  → to match. Set above the server's parallel, extra calls queue
+  → inside the server and can hit the timeout.
+  → Cloud: what your provider's rate limit allows. Burst mode uses
+  → the room between max_workers and this cap.
 
 llm.endpoints[].anonymize
   → true/false. Anonymize hostnames, usernames, IPs, and domains
   → before sending to this endpoint. Always true for cloud endpoints.
   → Not needed for local Ollama.
+
+llm.endpoints[].rr_fallback
+  → (1.2) true/false. Only with strategy "round_robin_fallback": keeps
+  → this endpoint out of the rotation; it is used only when the
+  → rotation fails. Shown as "Round-robin fallback" on the card.
+
+llm.endpoints[].thinking
+  → (1.2) "disabled" (Off) | "adaptive" (On, the model's own default)
+  → | "between_tools" (Claude Sonnet 5.5's lowest setting). Shown as
+  → "Extended thinking / reasoning" on the card. Leave it out for
+  → jrSOCtriage's default: Off for Claude Haiku 5.5 and GPT-6 Luna,
+  → the model's own default for everything else. See THINKING /
+  → REASONING for what each setting does on each model type and for
+  → our test results.
+
+llm.endpoints[].new_model
+  → (1.2) true for a cloud model that isn't on this release's
+  → supported-model list: thinking is sent as configured, and you are
+  → responsible for the model name and its thinking settings. Local
+  → endpoints always work this way.
+
+llm.endpoints[].effort
+  → (1.2) Expert setting, config.json only. Anthropic Claude 5.x
+  → models that support it: "low" … "max". See config_instructions.txt.
 
 llm.endpoints[].keep_alive
   → Ollama only. How long to keep model loaded in VRAM after a call.
@@ -6242,6 +7016,14 @@ What gets shipped:
   - enrichment (canonical_hostname, abuse score, mitre tags)
   - prompt (controlled by logging.prompt_log_mode — see below)
   - status fields for filtering (gl2_triage_complete, etc.)
+  - gl2_llm_route (1.2): primary | failover | burst — how the
+    verdict was obtained (see QUALITY OF SERVICE)
+
+Time fields: the message timestamp is the Wazuh alert time, not the
+time the verdict was shipped, and wazuh_first_seen holds the raw
+Wazuh value. Alerts can be shipped out of order; sort by timestamp for
+timelines (see QUALITY OF SERVICE, ALERTS CAN BE PROCESSED OUT OF
+ORDER).
 
 If output.graylog.enabled is true but host is empty, the pipeline
 logs an error and the alert is NOT shipped. Verify by tailing logs
@@ -6469,6 +7251,49 @@ When rule 504 fires on Domain_Controller, the prompt includes:
 The host match is case-insensitive against the alert's canonical
 hostname. Hosts not listed in host_notes get no host-specific line
 (the global note still applies).
+
+
+SURICATA SIGNATURES SHARE ONE WAZUH RULE
+----------------------------------------
+
+Wazuh files every Suricata alert under one rule, 86601, whatever the
+signature. Three things in jrSOCtriage key on the Wazuh rule ID, so
+all three treat different Suricata signatures as one rule:
+
+  - Deduplication. The dedup key is rule ID + host, so every Suricata
+    signature on a host shares one window. The first Suricata alert
+    on a host is triaged, and a different signature on the same host
+    inside the window is counted as a repeat and not triaged — a
+    benign signature can open a window that holds back a serious one
+    a minute later.
+  - Rule notes. A rules.json note for 86601 applies to every
+    signature; it can't target one.
+  - Graylog grouping. wazuh_rule_id groups every signature as one
+    row; the signature is only in the message text.
+
+The same applies to other Wazuh catch-all rules, but Suricata is
+where severity varies most under one ID.
+
+Workaround (no jrSOCtriage change): give the signatures that matter
+their own Wazuh rule ID with a child rule in the Wazuh manager's
+local_rules.xml. That fixes dedup, rule notes and grouping for that
+signature at once. Example — UNTESTED as written here; check the
+field path against one of your own Suricata alerts and test on your
+manager before relying on it:
+
+  <group name="suricata,local,">
+    <!-- one rule per signature; use an unused id from 100000-120000 -->
+    <rule id="100200" level="3">
+      <if_sid>86601</if_sid>
+      <field name="alert.signature_id">^2006380$</field>
+      <description>Suricata: $(alert.signature)</description>
+    </rule>
+  </group>
+
+The signature ID comes from the alert's data.alert.signature_id
+(2006380 is only an example). Restart the Wazuh manager after
+editing. jrSOCtriage then sees rule 100200 for that signature: its
+own dedup window, its own rule note, its own row in Graylog.
 
 
 WHERE NOTES LIVE
@@ -6731,6 +7556,17 @@ THE FLOW
 5. DEANONYMIZATION: Before the response is written to Graylog
    fields (gl2_llm_summary, gl2_llm_reasoning, gl2_llm_missing,
    gl2_llm_verdict), it is reverse-mapped back to real values.
+
+   The aliases are written in lower case (host-c, user-3), but a
+   model doesn't always keep them that way: it may capitalize one at
+   the start of a sentence ("Host-c logged on at 09:14") or in a
+   heading. In 1.1 the restore only matched the exact lower-case
+   alias, so a capitalized "Host-c" was left in the answer and the
+   analyst saw the alias instead of "Laptop1". Since 1.2 the restore
+   matches an alias whatever its capitalization, so "Host-c",
+   "HOST-C" and "host-c" all come back as "Laptop1". It still matches
+   only whole aliases, so an alias never rewrites part of a longer
+   name or address (host-c is not touched inside host-cx).
 
 6. The deanonymized response is what you see in Graylog.
 

@@ -290,14 +290,104 @@ PROCESSING, LLM & ETC. sub-tab (top to bottom):
                     Always Include Hosts - one hostname per line.
                     Same as Always Include Networks but per-host.
 
+  QoS / Max Workers (1.2)
+                  - Global Max Workers (Processing): how many alerts
+                    are in flight at once — the only setting that
+                    creates parallel LLM calls. Each worker carries
+                    one alert through the whole pipeline.
+
+                    Queue-wait threshold (seconds): how long the
+                    oldest waiting alert may wait before burst mode
+                    starts. Blank = the average timeout of the
+                    endpoints taking normal traffic.
+
+                    Longer timeout for high-severity alerts (toggle)
+                    and Extra seconds: adds the extra seconds to every
+                    endpoint's timeout for rule level 10 and above.
+                    Failover usually answers in a few seconds, so this
+                    only helps if you'd rather wait for the primary.
+
+                    Burst mode (toggle): adds workers on top of Max
+                    Workers while alerts back up, sends their calls to
+                    the fallback endpoints (or to the cloud endpoints
+                    themselves when there is no fallback), and never
+                    goes past an endpoint's Max Concurrent. Workers
+                    are removed 10 seconds after demand falls.
+                    Daily burst-call limit, or Unlimited (default):
+                    resets at local midnight; failover calls are never
+                    counted.
+                    Burst curve (toggle): Off (default) goes straight
+                    to the endpoints' Max Concurrent; On adds workers
+                    in three tiers, each measured in multiples of the
+                    queue-wait threshold (default 1x -> 1, 2x -> 3,
+                    3x -> unlimited).
+
+                    All off by default. See running_instructions.txt,
+                    QUALITY OF SERVICE, for how burst mode behaves and
+                    how to size with it. Restart the pipeline after
+                    changing these.
+
   LLM Endpoints   - Add, remove, enable/disable LLM endpoints.
                     Each endpoint has a type (Ollama, Gemini, OpenAI,
                     Anthropic, llamacpp), model string, and connection
-                    details. Round-robin or fallback strategy is
-                    selected at the bottom.
+                    details.
 
-                    Max LLM Workers controls concurrent calls across
-                    all endpoints. Max Concurrent is per-endpoint.
+                    Strategy: Fallback, Round Robin, or Round Robin
+                    with Fallback (1.2 — rotates across the endpoints
+                    not marked Round-robin fallback and uses the marked
+                    ones, in priority order, only when the rotation
+                    fails). The strategy chooses which endpoint a call
+                    tries first; it does not make calls wait for each
+                    other.
+
+                    Per endpoint card:
+                      Max Concurrent - the most calls to this endpoint
+                        at once: a cap, not a number of workers.
+                        Defaults (1.2): 1 for local, 10 for cloud.
+                        Local: match llama.cpp -np / Ollama parallel
+                        (1); the card warns above 1. Cloud: your
+                        provider's rate limit.
+                      Anonymize prompts sent to cloud endpoint.
+                      Round-robin fallback (1.2) - only with Round
+                        Robin with Fallback: keeps this endpoint out of
+                        the rotation; used when the rotation fails.
+                      Model (1.2) - suggests the models this release
+                        knows, marks the ones tested with jrSOCtriage,
+                        and checks the name as you type (typo-sized
+                        "did you mean" suggestions). Any name can still
+                        be typed.
+                      Extended thinking / reasoning (1.2) - On (model
+                        default) or Off; Claude Sonnet 5.5 also offers
+                        "Off - between tools". Off is faster and costs
+                        less (thinking is billed as output); what it
+                        does to verdicts depends on the model (see
+                        running_instructions.txt, THINKING /
+                        REASONING). The message under it says when a
+                        model can't turn thinking off, always reasons,
+                        or doesn't reason. Default when not set: Off
+                        for Claude Haiku 5.5 and GPT-6 Luna, the
+                        model's own default otherwise. Not shown for
+                        Gemini (no current Gemini model can turn
+                        thinking off).
+                      New model (1.2) - tick for a cloud model newer
+                        than this release's list. Thinking is then sent
+                        as you set it, and you're responsible for the
+                        model name and its thinking settings. Without
+                        it, Save refuses Off for a model that isn't on
+                        the list. Local endpoints always work this way.
+                      Test endpoint (1.2) - sends one made-up alert
+                        with this card's current settings, saved or
+                        not, and reports what failed (connection, API
+                        key, model, a rejected setting, credit or rate
+                        limit, timeout, response format), the response
+                        time, output and thinking tokens, and the
+                        request and response (API key removed). One
+                        billed call on cloud; asks for your
+                        authenticator code.
+
+                    Saving the LLM settings keeps endpoint keys the
+                    form doesn't show (for example "effort", an
+                    expert setting in config.json only).
 
   Observability   - Pipeline-health telemetry and debug controls.
                     The card holds a Debug subsection containing

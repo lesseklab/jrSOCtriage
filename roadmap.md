@@ -49,7 +49,7 @@ This release establishes the core value proposition: LLM-assisted triage that re
 
 ---
 
-## v1.1 — Expanded threat-intelligence enrichment (current)
+## v1.1 — Expanded threat-intelligence enrichment
 
 **Status: shipped 2026-07-19.**
 
@@ -89,9 +89,19 @@ The value is *more actionable triage*, not *more integrations*. The headline is 
 
 ---
 
-## v1.2 — Quality of life and security hardening
+## v1.2 — Quality of life and security hardening (current)
 
 **Goal: make v1.0 deployable in environments with stricter security requirements, without changing the architecture.**
+
+**Status: 1.2.0 shipped (first part).** The cloud fast-tier LLMs slowed down after 1.1 shipped, so keeping up needed far more workers than 1.1 was built for; 1.2.0 ships the load and surge work early rather than holding it for the rest of 1.2. In 1.2.0:
+- **Burst mode** — what this plan called adaptive surge handling and adaptive LLM rotation, as built: when alerts back up, extra workers are added on top of Max Workers and their calls go to the fallback (or cloud) endpoints; they retire about 10 seconds after the queue clears. Optional curve, daily call limit, 429 back-off. Surge-triggered dedup widening and intake shaping were not built — burst mode recruits capacity instead, and the backlog stays in memory, unbounded, so no alert is dropped.
+- Shared keep-alive HTTP pools and enrichment moved after deduplication, which removed the stalls in large worker pools.
+- Longer timeout for high-severity alerts; Round Robin with Fallback strategy.
+- Thinking / reasoning on or off per endpoint, with a supported-model list.
+- **Test endpoint** button (the "LLM ping" below, as built).
+- Free-threaded Python guide for very large worker pools.
+
+Still to come in 1.2.x: alert correlation rework, keyring credential storage, password change preserving TOTP, the email test in the GUI, Suricata-signature-aware deduplication (the dedup key and rule notes per Suricata signature, and the signature as its own Graylog field), log rollover, and per-role context windows. Moved to v1.3: the vLLM adapter (no adopters yet). Dropped: severity ordering of queued alerts (burst mode and the high-severity timeout cover the need).
 
 This release addresses the rough edges in v1.0 that block adoption in security-conscious deployments. Nothing here changes the storage model or the single-tenant assumption.
 

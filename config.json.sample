@@ -134,6 +134,20 @@
       }
     ]
   },
+  "qos": {
+    "high_severity_extra_timeout": false,
+    "high_severity_extra_timeout_s": 15,
+    "burst_mode": false,
+    "burst_max_queue_wait_s": null,
+    "burst_daily_limit": 100,
+    "burst_daily_unlimited": true,
+    "burst_curve": false,
+    "burst_tiers": [
+      {"wait_multiplier": 1, "workers": 1},
+      {"wait_multiplier": 2, "workers": 3},
+      {"wait_multiplier": 3, "workers": 10, "unlimited": true}
+    ]
+  },
   "email": {
     "enabled": false,
     "smtp_host": "smtp.gmail.com",

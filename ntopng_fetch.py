@@ -17,6 +17,7 @@ after any ntopng upgrade.
 import logging
 import time
 import requests
+import http_session
 
 try:
     import perf_diag
@@ -88,16 +89,16 @@ class NtopngSession:
         # TLS verification toggle. Default True. Set to False for self-signed
         # reverse-proxy deployments. Matches the pattern used in graylog_fetch.
         self.verify_ssl = ntop_cfg.get("verify_ssl", True)
-        self.session    = requests.Session()
         # Pool sized for the worker count. The default HTTPAdapter
         # (pool_maxsize=10) under 40 workers caused constant connection
         # churn — connections 11..40 were created, used once, and
         # discarded ("Connection pool is full, discarding connection",
         # counter in the hundreds during the 2026-06-11 LOAC runs).
-        _adapter = requests.adapters.HTTPAdapter(
-            pool_connections=4, pool_maxsize=64)
-        self.session.mount("http://", _adapter)
-        self.session.mount("https://", _adapter)
+        # v1.2 (2026-12-15): sized to max_workers + burst capacity via
+        # http_session instead of a hard-coded 64 that predates burst.
+        # This client keeps its OWN Session (not http_session's shared
+        # one) because the login cookie lives on it.
+        self.session    = http_session.make_session()
         self._logged_in = False
 
     def login(self):

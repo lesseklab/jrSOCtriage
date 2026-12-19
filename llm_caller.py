@@ -12,6 +12,18 @@ import re
 import threading
 import time
 import requests
+import http_session
+import model_support
+
+
+def _http():
+    """
+    The shared LLM Session (v1.2, 2026-12-15): keep-alive connection pools
+    sized to max_workers + burst capacity, replacing a new Session,
+    connection, DNS lookup and TLS handshake on every LLM call. See
+    http_session.py for the evidence, sizing and serialization notes.
+    """
+    return http_session.get_session("llm")
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -39,6 +51,12 @@ _last_failure_reasons: dict = {}
 # recent matters", above) and remains so; the lock is for structural safety,
 # not for fixing that pre-existing benign race.
 _last_failure_lock = threading.Lock()
+
+# v1.2 burst mode: per-thread marker set when a cloud call sees HTTP 429,
+# even one a retry later recovered from. call_llm reports it for burst-routed
+# calls so the burst controller can stop adding workers. Thread-local: each
+# worker reads only its own calls; no lock.
+_tls = threading.local()
 
 
 # Retry policy for transient cloud-API errors. Local endpoints (ollama,
@@ -77,8 +95,67 @@ _RETRY_ELIGIBLE_TYPES = {"anthropic", "openai", "gemini"}
 _LLM_TEMPERATURE = 0.2
 _LLM_MAX_TOKENS  = 4096
 
+# v1.2 QoS
+# Local servers (llama.cpp -np 1, Ollama default) run one call at a time, so a
+# local endpoint with no max_concurrent key gets 1. Cloud endpoints get 10.
+# Before 1.2 every type defaulted to 10, which let more calls queue inside a
+# -np 1 server than it could serve. The interface writes the same defaults.
+_LOCAL_TYPES = ("ollama", "llamacpp")
+_DEFAULT_MAX_CONCURRENT_LOCAL = 1
+_DEFAULT_MAX_CONCURRENT_CLOUD = 10
+# Longer timeout for high-severity alerts (qos.high_severity_extra_timeout):
+# alerts at or above this rule level get qos.high_severity_extra_timeout_s
+# added to each endpoint's timeout. Fixed level; the extra seconds are the
+# operator's setting.
+_HIGH_SEVERITY_LEVEL = 10
+_HIGH_SEVERITY_EXTRA_MAX_S = 300
+_qos_warned: set = set()  # warn once per bad setting, not once per alert
 
-def _build_openai_body(model, prompt):
+
+def _default_max_concurrent(ep_type):
+    """max_concurrent for an endpoint whose config has no max_concurrent key."""
+    if (ep_type or "ollama").lower() in _LOCAL_TYPES:
+        return _DEFAULT_MAX_CONCURRENT_LOCAL
+    return _DEFAULT_MAX_CONCURRENT_CLOUD
+
+
+def _high_severity_extra_seconds(config, rule_level):
+    """
+    Extra timeout seconds for this alert's LLM calls, or 0.
+
+    Non-zero only when qos.high_severity_extra_timeout is true and the alert's
+    rule level is >= _HIGH_SEVERITY_LEVEL. A missing or invalid seconds value
+    disables the extension (logged once) rather than guessing.
+    """
+    if rule_level is None:
+        return 0
+    try:
+        level = int(rule_level)
+    except (TypeError, ValueError):
+        return 0
+    if level < _HIGH_SEVERITY_LEVEL:
+        return 0
+    qos = (config or {}).get("qos")
+    if not isinstance(qos, dict) or qos.get("high_severity_extra_timeout") is not True:
+        return 0
+    raw = qos.get("high_severity_extra_timeout_s", 15)
+    try:
+        extra = int(raw)
+    except (TypeError, ValueError):
+        extra = 0
+    if not 1 <= extra <= _HIGH_SEVERITY_EXTRA_MAX_S:
+        if "high_severity_extra_timeout_s" not in _qos_warned:
+            _qos_warned.add("high_severity_extra_timeout_s")
+            logger.warning(
+                f"qos.high_severity_extra_timeout_s={raw!r} is not a whole number "
+                f"from 1 to {_HIGH_SEVERITY_EXTRA_MAX_S} — high-severity alerts use "
+                f"the normal endpoint timeouts"
+            )
+        return 0
+    return extra
+
+
+def _build_openai_body(model, prompt, endpoint_cfg=None):
     """Build the OpenAI chat-completions request body.
 
     For GPT-5, GPT-6, and the matched o-series models, send
@@ -91,6 +168,10 @@ def _build_openai_body(model, prompt):
 
     Detection uses a name-prefix check. Extend the tuple if OpenAI ships
     more families with the new contract.
+
+    v1.2 reasoning control (2026-12-16): model_support.resolve decides
+    whether to add reasoning_effort "none" (Off). GPT-6 Luna defaults to
+    Off; other models send nothing unless configured. See model_support.py.
     """
     m = (model or "").lower()
     uses_completion_tokens = m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
@@ -103,6 +184,86 @@ def _build_openai_body(model, prompt):
     else:
         body["max_tokens"] = _LLM_MAX_TOKENS
         body["temperature"] = _LLM_TEMPERATURE
+    body.update(model_support.resolve("openai", model, endpoint_cfg)["fields"])
+    return body
+
+
+# v1.2 thinking control for Anthropic Claude 5.x (2026-12-15).
+#
+# WHY: Claude 5.x models think by default (adaptive thinking), and thinking
+# is billed as output tokens even though Haiku 5.5 returns the thinking block
+# empty. The 2026-12-15 500x runs on claude-haiku-5-5 sent no `thinking`
+# setting, so every triage call could think up to max_tokens before its
+# ~900-character verdict — that is where most of the day's spend went, and
+# a large share of the ~9-10 s call time. Kevin, 2026-12-15: "This would
+# have saved us buckets of tokens."
+#
+# What the API accepts (platform.claude.com docs, read 2026-12-15):
+#   - Haiku 5.x: thinking {"type": "disabled"} at effort high or below;
+#     400 at xhigh/max. Default effort medium.
+#   - Sonnet 5.5: no "disabled"; {"type": "between_tools"} is the
+#     no-up-front-thinking mode, at low/medium/high only.
+#   - Opus 5.5: thinking cannot be disabled — "disabled" is a 400. Effort
+#     is the only control.
+#   - Sonnet 5 / Opus 5: "disabled" accepted per the docs (read 2026-12-16;
+#     not live-tested). Opus 5 at effort high or below.
+#   - Pre-5.x models: thinking is off unless requested; nothing to send.
+# Prompt wording ("answer directly") does NOT reliably stop Haiku 5.5 from
+# thinking (Anthropic's testing) — it has to be the request parameter.
+#
+# v1.2 thinking/reasoning list (2026-12-16): the decision now lives in
+# model_support.py - one list of known models, exact family matching, used
+# by every endpoint type and by the web interface's live check. This
+# function keeps its name and return shape for its callers.
+#
+# Per-endpoint config, all optional:
+#   "thinking":  "disabled" | "adaptive" | "between_tools"
+#   "effort":    "low" | "medium" | "high" | "xhigh" | "max"  (expert, 5.x only)
+#   "new_model": true  -> sent as configured, list not consulted
+# Defaults: Claude Haiku 5.5 -> thinking disabled; models not on the list ->
+# nothing sent, the model's own default applies.
+# Pure function of (model, endpoint config): no shared state, no lock.
+_ANTHROPIC_EFFORTS = model_support.ANTHROPIC_EFFORTS
+
+
+def anthropic_thinking_settings(model, endpoint_cfg=None):
+    """
+    Resolve what to send for thinking/effort on an Anthropic endpoint.
+    Returns (thinking_obj_or_None, effort_or_None, notes) where notes is a
+    list of human-readable warnings about config values that were not sent.
+    Logged once at start-up by warmup_model, never on the per-call path.
+    """
+    r = model_support.resolve("anthropic", model, endpoint_cfg)
+    f = r["fields"]
+    return f.get("thinking"), (f.get("output_config") or {}).get("effort"), r["notes"]
+
+
+def _build_anthropic_body(model, prompt, endpoint_cfg=None):
+    """Build the Anthropic Messages request body.
+
+    The Claude 5.x models (Haiku 5.5 first seen 2026-12-13) reject
+    'temperature' with HTTP 400 "`temperature` is deprecated for this model",
+    so it is omitted for them. Older models (claude-haiku-4-5 and earlier)
+    keep the explicit temperature, same as before.
+
+    Detection uses a name-prefix check, like _build_openai_body. Extend the
+    tuple if Anthropic ships more families with the new contract.
+    """
+    m = (model or "").lower()
+    no_temperature = m.startswith(("claude-haiku-5", "claude-sonnet-5", "claude-opus-5",
+                                   "claude-fable-5", "claude-mythos-5"))
+    body = {
+        "model": model,
+        "max_tokens": _LLM_MAX_TOKENS,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if not no_temperature:
+        body["temperature"] = _LLM_TEMPERATURE
+    thinking, effort, _notes = anthropic_thinking_settings(model, endpoint_cfg)
+    if thinking is not None:
+        body["thinking"] = thinking
+    if effort is not None:
+        body["output_config"] = {"effort": effort}
     return body
 
 
@@ -188,15 +349,18 @@ def _post_with_retry(url, ep_type, name, **kwargs):
     """
     if ep_type not in _RETRY_ELIGIBLE_TYPES:
         # Local endpoint — single attempt, no retry overhead
-        return requests.post(url, **kwargs)
+        return _http().post(url, **kwargs)
 
     attempts_used = 0
     elapsed = 0.0
     start = time.monotonic()
 
     while True:
-        resp = requests.post(url, **kwargs)
+        resp = _http().post(url, **kwargs)
         elapsed = time.monotonic() - start
+
+        if resp.status_code == 429:
+            _tls.saw_429 = True
 
         # Success or non-retryable failure — return immediately
         if resp.status_code == 200 or resp.status_code not in _RETRY_POLICY:
@@ -239,6 +403,158 @@ def _get_next_endpoint_rr(endpoints):
         idx = _rr_index % len(endpoints)
         _rr_index += 1
     return idx
+
+
+def _order_endpoints(endpoints, strategy):
+    """
+    Order the (enabled, priority-sorted) endpoints for one alert's call.
+
+    fallback             -> priority order.
+    round_robin          -> rotate the starting endpoint each call; the rest
+                            follow in order, so a failed call still fails
+                            over to the others. rr_fallback flags are ignored.
+    round_robin_fallback -> (v1.2) rotate across the endpoints WITHOUT
+                            rr_fallback: true (the rotation, failing over
+                            within it as round_robin does); the rr_fallback
+                            endpoints follow in priority order and are only
+                            reached when every rotation endpoint failed for
+                            this alert. With no rotation endpoints left it
+                            is plain priority order over the fallbacks.
+    Anything else is treated as fallback, as before 1.2.
+    """
+    if strategy == "round_robin":
+        if len(endpoints) > 1:
+            start = _get_next_endpoint_rr(endpoints)
+            return endpoints[start:] + endpoints[:start]
+        return list(endpoints)
+    if strategy == "round_robin_fallback":
+        rotation  = [e for e in endpoints if e.get("rr_fallback") is not True]
+        fallbacks = [e for e in endpoints if e.get("rr_fallback") is True]
+        if len(rotation) > 1:
+            start = _get_next_endpoint_rr(rotation)
+            rotation = rotation[start:] + rotation[:start]
+        return rotation + fallbacks
+    return list(endpoints)
+
+
+def _is_local(ep):
+    return (ep.get("type") or "ollama").lower() in _LOCAL_TYPES
+
+
+def endpoint_max_concurrent(ep):
+    """The endpoint's max_concurrent, with the per-type default."""
+    try:
+        return max(1, int(ep.get("max_concurrent", _default_max_concurrent(ep.get("type")))))
+    except (TypeError, ValueError):
+        return _default_max_concurrent(ep.get("type"))
+
+
+def burst_targets(config):
+    """
+    v1.2 burst mode: the endpoints burst workers call, per Kevin's case table
+    (2026-12-11). Deliberately a case list, not a general rule:
+
+      Fallback strategy, primary + fallback(s)      -> the fallback endpoints
+      Fallback strategy, single cloud endpoint      -> that cloud endpoint
+      Fallback strategy, single local endpoint      -> none (no spare capacity)
+      Round robin, all local                        -> none (no spare capacity)
+      Round robin, all cloud                        -> the cloud rotation
+      Round robin, mixed local + cloud              -> none (not specified)
+      RR with Fallback, local rotation + fallbacks  -> the RR-fallback endpoints
+      RR with Fallback, local rotation, no fallback -> none
+      RR with Fallback, cloud rotation (+/- fallbacks) -> the cloud rotation
+                                                    (the one exception: not
+                                                    the fallback tier)
+      RR with Fallback, mixed rotation              -> none (not specified)
+      RR with Fallback, every endpoint flagged      -> as the fallback strategy
+
+    Returns (targets, reason). targets is a priority-ordered list; reason is
+    a short description for the startup log.
+    """
+    endpoints = get_endpoints(config)
+    strategy = (config.get("llm", {}).get("strategy", "fallback") or "fallback").lower()
+
+    def _fallback_case(eps):
+        if len(eps) >= 2:
+            return eps[1:], "the fallback endpoints"
+        if len(eps) == 1 and not _is_local(eps[0]):
+            return list(eps), "the cloud endpoint (no fallback configured)"
+        if len(eps) == 1:
+            return [], "single local endpoint, no fallback: no spare capacity"
+        return [], "no enabled endpoints"
+
+    if strategy == "round_robin":
+        if not endpoints:
+            return [], "no enabled endpoints"
+        if all(_is_local(e) for e in endpoints):
+            return [], "local round robin: no spare capacity"
+        if all(not _is_local(e) for e in endpoints):
+            return list(endpoints), "the cloud rotation"
+        return [], "mixed local + cloud rotation: not specified, burst disabled"
+    if strategy == "round_robin_fallback":
+        rotation  = [e for e in endpoints if e.get("rr_fallback") is not True]
+        fallbacks = [e for e in endpoints if e.get("rr_fallback") is True]
+        if not rotation:
+            return _fallback_case(fallbacks)
+        if all(not _is_local(e) for e in rotation):
+            return rotation, "the cloud rotation"
+        if all(_is_local(e) for e in rotation):
+            if fallbacks:
+                return fallbacks, "the RR-fallback endpoints"
+            return [], "local rotation with no RR-fallback: no spare capacity"
+        return [], "mixed local + cloud rotation: not specified, burst disabled"
+    return _fallback_case(endpoints)
+
+
+def normal_pool(config):
+    """The enabled endpoints that take normal traffic. Fallback -> the
+    priority-1 endpoint; round robin -> all; round robin with fallback ->
+    the rotation (all of them if every endpoint is flagged)."""
+    endpoints = get_endpoints(config)
+    strategy = (config.get("llm", {}).get("strategy", "fallback") or "fallback").lower()
+    if strategy == "round_robin":
+        return list(endpoints)
+    if strategy == "round_robin_fallback":
+        return [e for e in endpoints if e.get("rr_fallback") is not True] or list(endpoints)
+    return list(endpoints[:1])
+
+
+def pool_average_timeout(config):
+    """
+    Average timeout_seconds of the pool (normal_pool). Default for the burst
+    queue-wait threshold. Same rule as the interface's placeholder (which
+    rounds half up, so this does too). None with no enabled endpoints.
+    """
+    pool = normal_pool(config)
+    if not pool:
+        return None
+    vals = []
+    for e in pool:
+        try:
+            vals.append(int(e.get("timeout_seconds", 60)))
+        except (TypeError, ValueError):
+            vals.append(60)
+    return int(sum(vals) / len(vals) + 0.5)
+
+
+def _order_burst(endpoints, targets):
+    """Burst call order: the targets (rotated when there are several), then
+    the rest of the normal endpoints in priority order, so a burst call that
+    fails on every target still gets an answer if one is to be had.
+
+    The rotation pointer is per thread (each burst worker rotates through
+    the targets from a random start), not shared: no lock on the burst
+    path, and it leaves the strategy's own round-robin pointer alone."""
+    names = {t.get("name") for t in targets}
+    t = [e for e in endpoints if e.get("name") in names]
+    if len(t) > 1:
+        i = getattr(_tls, "burst_rr", None)
+        if i is None:
+            i = random.randrange(len(t))
+        _tls.burst_rr = i + 1
+        start = i % len(t)
+        t = t[start:] + t[:start]
+    return t + [e for e in endpoints if e.get("name") not in names]
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +612,7 @@ def _call_endpoint(prompt, endpoint_cfg, config=None):
     keep_alive = endpoint_cfg.get("keep_alive", -1)
     ep_type    = endpoint_cfg.get("type", "ollama").lower()
     name       = endpoint_cfg.get("name", url)
-    max_concurrent = int(endpoint_cfg.get("max_concurrent", 10))
+    max_concurrent = int(endpoint_cfg.get("max_concurrent", _default_max_concurrent(ep_type)))
 
     # Acquire per-endpoint concurrency semaphore.
     # IMPORTANT: _call_endpoint_inner has its own try/finally that releases
@@ -331,6 +647,7 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
     anonymized = False
     try:
         start = datetime.now(timezone.utc).timestamp()
+        usage_note = ""   # set by endpoint types that report token usage
         # debug_llm_payload — verifies anonymization works as expected on
         # cloud endpoints by logging the exact prompt and response. This is
         # an audit tool for cloud-bound traffic only. We deliberately do
@@ -404,15 +721,21 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
             # of leaked reasoning_content and no clean content block. 16384
             # gives gemma enough headroom to complete deliberation and write
             # a clean final-answer block within the request timeout.
-            resp = requests.post(
+            # v1.2 (2026-12-16): Off adds chat_template_kwargs
+            # {"enable_thinking": false}. Model dependent - it works only if
+            # the model's chat template reads that variable (Qwen-style
+            # templates do); llama.cpp endpoints are always "New model".
+            _body = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "temperature": _LLM_TEMPERATURE,
+                "max_tokens": 16384,
+            }
+            _body.update(model_support.resolve("llamacpp", model, endpoint_cfg)["fields"])
+            resp = _http().post(
                 f"{url}/v1/chat/completions",
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "temperature": _LLM_TEMPERATURE,
-                    "max_tokens": 16384,
-                },
+                json=_body,
                 timeout=timeout,
             )
             if resp.status_code != 200:
@@ -422,6 +745,13 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
             data = resp.json()
             message = data.get("choices", [{}])[0].get("message", {}) or {}
             response_text = (message.get("content") or "").strip()
+            # v1.2: how much the model thought - 0 when Off took effect.
+            try:
+                _u = data.get("usage") or {}
+                usage_note = (f" out_tokens={_u.get('completion_tokens')}"
+                              f" reasoning_chars={len(message.get('reasoning_content') or '')}")
+            except AttributeError:
+                usage_note = ""
             if not response_text:
                 # Final-answer block was empty; fall back to reasoning_content.
                 # Observed gemma behavior on llama-server: the VERDICT block
@@ -475,7 +805,7 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
                 f"{base_url}/v1/chat/completions",
                 ep_type, name,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=_build_openai_body(model, prompt),
+                json=_build_openai_body(model, prompt, endpoint_cfg),
                 timeout=timeout,
             )
             if resp.status_code != 200:
@@ -483,6 +813,14 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
                 _record_failure(name, f"HTTP {resp.status_code}")
                 return None, name, model, False, None
             data = resp.json()
+            # Billed output, and how much of it was reasoning (v1.2,
+            # 2026-12-16) - same fields as the Anthropic line.
+            try:
+                _u = data.get("usage") or {}
+                usage_note = (f" out_tokens={_u.get('completion_tokens')}"
+                              f" reasoning_tokens={(_u.get('completion_tokens_details') or {}).get('reasoning_tokens', 0)}")
+            except AttributeError:
+                usage_note = ""
             try:
                 response_text = data["choices"][0]["message"]["content"].strip()
             except (KeyError, IndexError) as e:
@@ -504,12 +842,7 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
                     "anthropic-version": "2023-06-01",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": model,
-                    "max_tokens": _LLM_MAX_TOKENS,
-                    "temperature": _LLM_TEMPERATURE,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
+                json=_build_anthropic_body(model, prompt, endpoint_cfg),
                 timeout=timeout,
             )
             if resp.status_code != 200:
@@ -517,11 +850,34 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
                 _record_failure(name, f"HTTP {resp.status_code}")
                 return None, name, model, False, None
             data = resp.json()
+            # Billed output, and how much of it was thinking (v1.2). Appended
+            # to the existing "responded in" line below — the only place
+            # this cost was ever visible is the provider's console.
             try:
-                response_text = data["content"][0]["text"].strip()
-            except (KeyError, IndexError) as e:
+                _u = data.get("usage") or {}
+                usage_note = (f" out_tokens={_u.get('output_tokens')}"
+                              f" thinking_tokens={(_u.get('output_tokens_details') or {}).get('thinking_tokens', 0)}")
+            except AttributeError:
+                usage_note = ""
+            # The reply is a list of content blocks. Claude 5.x models think
+            # by default, so the first block can be {"type": "thinking", ...}
+            # (seen with claude-haiku-5-5, 2026-12-13) and the answer is in
+            # the "text" block(s) after it. Use the text blocks only.
+            try:
+                blocks = data["content"]
+                response_text = "".join(
+                    b.get("text", "") for b in blocks
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
+            except (KeyError, TypeError) as e:
                 logger.warning(f"[{name}] Could not parse Anthropic response: {e} | raw: {str(data)[:300]}")
                 _record_failure(name, f"unparseable response ({e})")
+                return None, name, model, False, None
+            if not response_text:
+                # e.g. stop_reason=max_tokens with the whole budget spent on thinking
+                logger.warning(f"[{name}] Anthropic response has no text block "
+                               f"(stop_reason={data.get('stop_reason')}) | raw: {str(data)[:300]}")
+                _record_failure(name, f"no text in response (stop_reason={data.get('stop_reason')})")
                 return None, name, model, False, None
 
         else:
@@ -535,17 +891,22 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
             # were generated. Letting ollama use its default (-1 = unlimited
             # within context window) prevents this. Temperature is still
             # explicit for cross-engine consistency with cloud endpoints.
-            resp = requests.post(
-                f"{url}/api/generate",
-                json={
-                    "model": model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "keep_alive": keep_alive,
-                    "options": {
-                        "temperature": _LLM_TEMPERATURE,
-                    },
+            # v1.2 (2026-12-16): Off adds "think": false. Model dependent,
+            # and not yet confirmed on /api/generate (Kevin: "if feasable") -
+            # Ollama endpoints are always "New model".
+            _body = {
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "keep_alive": keep_alive,
+                "options": {
+                    "temperature": _LLM_TEMPERATURE,
                 },
+            }
+            _body.update(model_support.resolve("ollama", model, endpoint_cfg)["fields"])
+            resp = _http().post(
+                f"{url}/api/generate",
+                json=_body,
                 timeout=timeout,
             )
             if resp.status_code != 200:
@@ -554,9 +915,19 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
                 return None, name, model, False, None
             data = resp.json()
             response_text = data.get("response", "").strip()
+            # v1.2: how much the model thought - 0 when Off took effect.
+            try:
+                usage_note = (f" out_tokens={data.get('eval_count')}"
+                              f" thinking_chars={len(data.get('thinking') or '')}")
+            except AttributeError:
+                usage_note = ""
 
         elapsed = round(datetime.now(timezone.utc).timestamp() - start, 1)
-        logger.info(f"[{name}] {model} responded in {elapsed}s ({len(response_text)} chars)")
+        # v1.2: route on the existing respond line (primary | failover |
+        # burst), set per attempt by call_llm in a thread-local — no new
+        # log call, no lock.
+        logger.info(f"[{name}] {model} responded in {elapsed}s ({len(response_text)} chars) "
+                    f"route={getattr(_tls, 'route', 'primary')}{usage_note}")
 
         # Empty response detection (L-15).
         # Before this guard, HTTP-200-with-empty-content would silently return
@@ -619,6 +990,31 @@ def _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
 # Model warmup — load model into VRAM before first alert
 # ---------------------------------------------------------------------------
 
+def _log_thinking_setting(name, ep_type, model, ep):
+    """
+    Say once, at start-up, what thinking / reasoning setting this endpoint
+    will send, and anything in its config that was not sent (v1.2,
+    2026-12-16). Never on the per-call path: logging takes the handler lock.
+    """
+    r = model_support.resolve(ep_type, model, ep)
+    shown = {k: v for k, v in r["fields"].items() if k != "output_config"}
+    line = f"[{name}] thinking: {r['sent']}"
+    if shown:
+        line += f" (sends {shown})"
+    if ep_type == "anthropic":
+        effort = (r["fields"].get("output_config") or {}).get("effort")
+        line += f", effort: {effort or 'model default'}"
+    logger.info(line)
+    if r["state"] == "new_model":
+        logger.info(f"[{name}] new model (not on the supported list): thinking/reasoning "
+                    f"sent as configured - not checked against the supported model list")
+    elif r["state"] == "local":
+        logger.info(f"[{name}] local model: thinking sent as configured - whether Off "
+                    f"works depends on the model")
+    for _n in r["notes"]:
+        logger.warning(f"[{name}] {_n}")
+
+
 def warmup_model(config):
     """
     Warm up all enabled LLM endpoints.
@@ -643,11 +1039,13 @@ def warmup_model(config):
         # Cloud endpoints don't need warmup
         if ep_type in ("gemini", "openai", "anthropic"):
             logger.info(f"[{name}] Cloud endpoint — no warmup needed")
+            _log_thinking_setting(name, ep_type, model, ep)
             print(f"[OK] {name} ready (cloud)")
             any_ready = True
             continue
 
         logger.info(f"Warming up [{name}] {model} ...")
+        _log_thinking_setting(name, ep_type, model, ep)
         print(f"[..] Loading {model} on {name} ...")
 
         try:
@@ -660,7 +1058,7 @@ def warmup_model(config):
                 # below is ~6k tokens, comparable to a real jrSOCtriage prompt.
                 # Uses /v1/chat/completions to match the production code path.
                 warmup_prompt = "The quick brown fox jumps over the lazy dog. " * 800
-                resp = requests.post(
+                resp = _http().post(
                     f"{url}/v1/chat/completions",
                     json={
                         "model": model,
@@ -671,7 +1069,7 @@ def warmup_model(config):
                     timeout=max(timeout, 120),  # warmup needs more time than normal calls
                 )
             else:
-                resp = requests.post(
+                resp = _http().post(
                     f"{url}/api/generate",
                     json={"model": model, "prompt": "ping", "stream": False, "keep_alive": keep_alive},
                     timeout=timeout,
@@ -701,11 +1099,20 @@ def warmup_model(config):
 # Main LLM caller — round robin or fallback across endpoints
 # ---------------------------------------------------------------------------
 
-def call_llm(prompt, config, raw_config=None):
+def call_llm(prompt, config, raw_config=None, rule_level=None, route=None, info=None):
     """
-    Send prompt to LLM endpoints in priority order.
-    Falls back to next endpoint on failure.
+    Send prompt to LLM endpoints in the order the strategy gives
+    (see _order_endpoints). Falls back to next endpoint on failure.
     raw_config is the full config dict passed to anonymize functions.
+    rule_level (v1.2, optional) is the alert's Wazuh rule level; with
+    qos.high_severity_extra_timeout on, levels >= 10 get extra seconds on
+    each endpoint's timeout. Callers that don't pass it get normal timeouts.
+    route (v1.2, optional): "burst" sends the call to the burst targets
+    first (see burst_targets / _order_burst). Anything else is normal
+    routing.
+    info (v1.2, optional): a dict the caller passes in; call_llm fills
+    info["route"] = "primary" | "failover" | "burst" (gl2_llm_route) and,
+    for burst calls, info["rate_limited"] = True when a call saw HTTP 429.
 
     Returns 5-tuple: (response_text, endpoint_name, model_name, anonymized, anon_prompt)
 
@@ -733,11 +1140,21 @@ def call_llm(prompt, config, raw_config=None):
     strategy = llm_cfg.get("strategy", "fallback").lower()
     logger.info(f"Sending prompt ({len(prompt)} chars) to LLM (strategy={strategy})")
 
-    if strategy == "round_robin" and len(endpoints) > 1:
-        start_idx = _get_next_endpoint_rr(endpoints)
-        ordered = endpoints[start_idx:] + endpoints[:start_idx]
+    is_burst = (route == "burst")
+    if is_burst:
+        targets, _ = burst_targets(config)
+        ordered = _order_burst(endpoints, targets) if targets else _order_endpoints(endpoints, strategy)
+        _tls.saw_429 = False
     else:
-        ordered = endpoints
+        ordered = _order_endpoints(endpoints, strategy)
+    if info is not None:
+        info["route"] = "burst" if is_burst else "primary"
+
+    extra_timeout = _high_severity_extra_seconds(config, rule_level)
+    # No per-alert log line for the extension: a logging call takes the
+    # handler lock, and this path must not add a lock entrance per alert
+    # (GIL convoy rule). A timeout still logs "Timed out after Ns" with the
+    # extended value.
 
     # Track why each endpoint failed so we can include the detail in the
     # synthetic failure response. Keyed by endpoint name. The actual
@@ -756,8 +1173,22 @@ def call_llm(prompt, config, raw_config=None):
         # (success would skip the _record_failure path entirely).
         with _last_failure_lock:
             _last_failure_reasons.pop(name, None)
-        response_text, ep_name, model, anonymized, anon_prompt = _call_endpoint(prompt, ep, config=raw_config)
+        ep_call = ep
+        if extra_timeout:
+            # Copy, never mutate: ep is the live config dict.
+            ep_call = dict(ep)
+            try:
+                base_timeout = int(ep.get("timeout_seconds", 60))
+            except (TypeError, ValueError):
+                base_timeout = 60
+            ep_call["timeout_seconds"] = base_timeout + extra_timeout
+        _tls.route = "burst" if is_burst else ("primary" if ep is ordered[0] else "failover")
+        response_text, ep_name, model, anonymized, anon_prompt = _call_endpoint(prompt, ep_call, config=raw_config)
+        if is_burst and info is not None and getattr(_tls, "saw_429", False):
+            info["rate_limited"] = True
         if response_text:
+            if info is not None and not is_burst and ep is not ordered[0]:
+                info["route"] = "failover"
             return response_text, ep_name, model, anonymized, anon_prompt
         # Read the structured failure reason recorded by _call_endpoint.
         # Fall back to a generic message if for some reason no reason was

@@ -145,10 +145,16 @@ max_batch_size
   Check with: grep "Batch limit" jrsoc.log | wc -l
 
 dedup_silence_seconds
-  Silence window for deduplication. Identical alert+host combinations
-  within this window are collapsed into one. Default: 240 (4 minutes),
-  which was raised from 30 after a storm test surfaced excessive LLM
-  load on rapid-fire duplicates.
+  Silence window for deduplication. Default: 240 (4 minutes), raised
+  from 30 after a storm test surfaced excessive LLM load on rapid-fire
+  duplicates. The first alert for a Wazuh rule on a host is triaged at
+  once and opens the window, timed from that first alert. Later alerts
+  for the same rule on the same host inside the window are not triaged
+  or shipped; they are counted into the frequency baseline. Repeats do
+  not extend the window. If the rule is still firing on that host after
+  the window ends, the next alert is triaged as a new one. A per-rule
+  override can be set in rules.json. See "DEDUPLICATION" in
+  running_instructions.txt.
 
 baseline_multiplier
   Multiplier over hourly average before flagging above-baseline in the
@@ -180,6 +186,16 @@ max_workers
   visible as backpressure_waits on the [BATCH] log line.
   Start at 1. Raise it if triage is falling behind ingest during
   sustained load rather than during isolated bursts.
+  max_workers is the only setting that creates parallel LLM calls.
+  An endpoint's max_concurrent is a cap on calls to that endpoint, not
+  a number of workers. Burst mode (qos.burst_mode, below) adds workers
+  on top of max_workers only while alerts are waiting.
+  On the standard Python build, keep max_workers plus burst capacity
+  at or below 260 (measured on a consumer Zen 5 CPU; slower cores
+  reach the limit sooner). If you need more, or the pipeline reaches 100% of
+  one CPU core, run it under free-threaded Python. See "HOW TO SIZE
+  WORKERS FOR YOUR DEPLOYMENT" and "FREE-THREADED PYTHON" in
+  running_instructions.txt.
 
 sensor_agent_names
   Agent names that identify the sensor host itself rather than a
@@ -397,6 +413,20 @@ llm.strategy
   "round_robin" — interleave calls evenly across enabled endpoints.
                   Keeps secondary endpoints warm and provides quality
                   comparison via gl2_llm_endpoint in Graylog.
+  "round_robin_fallback"
+                — (1.2) Round Robin with Fallback. Rotates across the
+                  endpoints that do not have rr_fallback set; the
+                  rr_fallback endpoints are used, in priority order,
+                  only when every endpoint in the rotation has failed
+                  for that alert.
+  The strategy chooses which endpoint a call tries first. It does not
+  make calls wait for each other: with "fallback", every worker's call
+  starts at the priority-1 endpoint, and the next endpoint gets a call
+  only when a call to the first fails (timeout, error, or a 429 still
+  failing after retries). A full endpoint is not a failure — a call
+  over its max_concurrent waits for a free slot there.
+  Round robin splits calls evenly by count, whatever each endpoint's
+  max_concurrent.
 
 llm.endpoints
   Array of endpoint configurations. Each endpoint is independently
@@ -407,31 +437,171 @@ llm.endpoints
                     as gl2_llm_endpoint, and in email subject lines.
   enabled           true/false. Set false to disable temporarily
                     without removing config.
-  url               Full HTTP URL of the LLM server including port.
+  url               Base URL of a local LLM server, including port.
                     Ollama default: http://HOST:11434
-                    OpenAI: https://api.openai.com/v1/chat/completions
-                    Anthropic: https://api.anthropic.com/v1/messages
-                    Gemini: https://generativelanguage.googleapis.com/...
-  type              "ollama", "openai", "anthropic", or "gemini".
-                    Different types use different request schemas.
+                    llama.cpp: http://HOST:8080
+                    Not used for Anthropic and Gemini, whose API
+                    addresses are built in. OpenAI: leave blank for
+                    api.openai.com, or give the base URL of an
+                    OpenAI-compatible server (without /v1 — the
+                    pipeline adds /v1/chat/completions).
+  type              "ollama", "llamacpp", "openai", "anthropic", or
+                    "gemini". Different types use different request
+                    schemas.
   model             Model identifier on the endpoint.
-                    Examples: "gemma4:26b" (ollama), "gpt-4o-mini"
-                    (openai), "claude-haiku-4-5-20251001" (anthropic),
-                    "gemini-2.5-flash" (gemini).
-  api_key           Required for cloud endpoints. Leave blank for Ollama.
+                    Examples: "Qwen4-35B-A3B-UD-Q3_K_XL" (llamacpp — a label;
+                    llama-server answers with whatever model it was
+                    started with), "gemma4:26b" (ollama),
+                    "gpt-6-luna" or "gpt-4o-mini" (openai),
+                    "claude-haiku-5-5" (anthropic), "gemini-3.8-flash"
+                    (gemini). See running_instructions.txt for the
+                    models we have tested and what we recommend.
+  api_key           Required for cloud endpoints. Leave blank for local
+                    endpoints.
   priority          Integer. Lower number = higher priority. Used by
                     fallback strategy and as fallback order in
                     round_robin when an endpoint fails.
   timeout_seconds   How long to wait for a response before failing
-                    over. 60-90 seconds is typical for gemma4:26b on
-                    an RTX 3090.
+                    over. Qwen4-35B-A3B on a 24 GB card (llama.cpp,
+                    -np 1): 45 seconds with thinking on, 30 seconds
+                    with thinking off. Cloud: keep it above the
+                    model's slowest normal answers — 35 seconds for
+                    GPT-6 Luna with reasoning off.
   keep_alive        Ollama-specific. -1 keeps the model loaded in
                     VRAM indefinitely (eliminates ~16s reload per
                     call). 0 unloads after each call to free VRAM.
                     Ignored for non-Ollama endpoints.
-  max_concurrent    Max simultaneous requests this endpoint will
-                    accept. Used to respect provider rate limits or
-                    keep a single GPU from being overcommitted.
+  max_concurrent    The most calls to this endpoint at once — a cap,
+                    not a number of workers. Calls in flight to an
+                    endpoint are the smaller of the workers routed to
+                    it and this cap; a call over the cap waits for a
+                    free slot. Defaults (1.2): 1 for local endpoints
+                    (match llama.cpp -np / Ollama parallel), 10 for
+                    cloud endpoints. On cloud, set it to what your
+                    provider's rate limit allows. Raising it does
+                    nothing unless max_workers (plus burst workers) is
+                    higher than it, and above 1 on a single-slot local
+                    server extra calls only queue inside the server
+                    and can hit the timeout.
+  anonymize         Cloud endpoints. true sends the prompt through the
+                    anonymizer (hostnames, users, domains, IPs, per
+                    anonymization.json) and restores the real names in
+                    the answer. If anonymization fails, the cloud call
+                    is refused rather than sent unanonymized.
+  rr_fallback       (1.2) true keeps this endpoint out of the Round
+                    Robin with Fallback rotation; it is used only when
+                    the rotation fails. Ignored by the other
+                    strategies.
+  thinking          (1.2) Thinking / reasoning for models that support
+                    it. "disabled" = Off, "adaptive" = On (the model's
+                    own default). "between_tools" is Claude Sonnet 5.5's
+                    lowest setting. Leave it out to use jrSOCtriage's
+                    default for the model: Off for Claude Haiku 5.5 and
+                    GPT-6 Luna, the model's own default for everything
+                    else. In the interface this is the "Extended
+                    thinking / reasoning" dropdown.
+                    Off is faster and costs less (thinking is billed as
+                    output). What it does to verdicts depends on the
+                    model — see "THINKING / REASONING" in
+                    running_instructions.txt for our test results.
+                    Cloud models are checked against this release's
+                    supported-model list: Off is sent only where the
+                    model supports it, and the start-up log says why
+                    when it is not. Gemini has no thinking control —
+                    no current Gemini model can turn thinking fully
+                    off — so nothing is sent for Gemini.
+                    llama.cpp: Off sends chat_template_kwargs
+                    {"enable_thinking": false}; it works only if the
+                    model's chat template reads that setting (Qwen4's
+                    does). Ollama: Off sends "think": false. Local
+                    models are never checked against the list — use
+                    Test endpoint to confirm Off took effect
+                    (thinking 0).
+  new_model         (1.2) true for a cloud model that is not on this
+                    release's supported-model list. The list is not
+                    consulted: thinking is sent as configured and any
+                    provider error is reported. You are responsible
+                    for the model name and for knowing which thinking
+                    settings it supports. Without it, a model that is
+                    not on the list runs with its own default, and Off
+                    is not sent (the interface will not save Off for
+                    it). Local endpoints always work this way.
+  effort            (1.2, expert setting — config.json only, no
+                    interface control.) Anthropic Claude 5.x only, and
+                    only on models that support it: "low", "medium",
+                    "high", "xhigh" or "max". Claude Haiku 5.x cannot
+                    combine thinking Off with effort "xhigh" or "max"
+                    (the API rejects it); jrSOCtriage then sends the
+                    model's default and logs why at start-up. Ignored,
+                    with a start-up log note, on other models and
+                    endpoint types.
+
+  Test endpoint (web interface, 1.2): each endpoint card has a Test
+  endpoint button. It sends one made-up alert with the card's current
+  settings, saved or not, and reports what failed — connection, API
+  key, model name, a rejected setting, credit or rate limit, timeout,
+  or response format — with the request and response shown (API key
+  removed). Cloud tests are one billed call. It asks for your
+  authenticator code.
+
+============================================================
+QOS (quality of service, 1.2)
+============================================================
+
+All of these are off by default; a config without a "qos" section
+runs exactly as 1.1 did. In the interface they are on the
+"QoS / Max Workers" card. Restart the pipeline after changing them.
+See "QUALITY OF SERVICE" in running_instructions.txt for how burst
+mode behaves and how to size it.
+
+qos.high_severity_extra_timeout
+  true adds qos.high_severity_extra_timeout_s seconds to every
+  endpoint's timeout for alerts at rule level 10 and above. Default
+  false. Failover usually answers in a few seconds, so this only helps
+  if you would rather wait for the primary than fail over.
+
+qos.high_severity_extra_timeout_s
+  Extra seconds for level 10+ alerts, 1–300. Default 15. An invalid
+  value disables the extension (logged once).
+
+qos.burst_mode
+  true lets the pipeline add extra workers when the queue backs up.
+  Default false. Burst workers are added on top of
+  processing.max_workers, their LLM calls go to the burst targets
+  (normally the fallback endpoints, or the cloud endpoints themselves
+  when there is no fallback), and they never go past an endpoint's
+  max_concurrent. They are removed 10 seconds after demand falls; a
+  retired worker finishes the alert it is on. With a single local
+  endpoint and no fallback there is nowhere to add workers, and the
+  start-up log says so.
+
+qos.burst_max_queue_wait_s
+  Burst mode starts when the oldest waiting alert has waited this many
+  seconds and 2 or more alerts are waiting. Leave it unset (null) to
+  use the average timeout_seconds of the endpoints taking normal
+  traffic.
+
+qos.burst_daily_unlimited
+  true (default): no daily cap on burst calls.
+
+qos.burst_daily_limit
+  With burst_daily_unlimited false: the most burst calls per local day
+  (default 100). When reached, burst mode stops until local midnight;
+  failover keeps working and failover calls are never counted. The
+  count survives restarts in .burst_state.json next to config.json.
+
+qos.burst_curve
+  false (default): once burst mode starts, workers are added straight
+  up to the burst targets' max_concurrent (never more than the alerts
+  waiting). true: workers are added in the steps set by
+  qos.burst_tiers as the wait grows.
+
+qos.burst_tiers
+  Three steps, used only with burst_curve true. Each has
+  "wait_multiplier" (how many times the queue-wait threshold the oldest
+  alert has waited) and "workers" (burst workers at that step); the
+  third may set "unlimited": true (up to the targets' max_concurrent).
+  Default: 1× → 1 worker, 2× → 3 workers, 3× → unlimited.
 
 ============================================================
 EMAIL

@@ -245,6 +245,9 @@ def build_gelf_message(alert, enrichment, baseline, llm_result=None,
             gelf["_gl2_llm_endpoint"] = llm_result["endpoint"]
         if llm_result.get("model"):
             gelf["_gl2_llm_model"]    = llm_result["model"]
+        # v1.2: which path produced the verdict — primary, failover or burst.
+        if llm_result.get("route"):
+            gelf["_gl2_llm_route"]    = llm_result["route"]
         gelf["_gl2_anon"] = "true" if llm_result.get("anonymized") else "false"
         if prompt:
             gelf["_gl2_llm_prompt"] = prompt

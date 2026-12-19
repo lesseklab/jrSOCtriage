@@ -1061,6 +1061,24 @@ HTML = """<!DOCTYPE html>
   }
   .toggle input:checked + .toggle-slider { background: var(--bg3); border-color: var(--green); }
   .toggle input:checked + .toggle-slider:before { background: var(--green); transform: translateX(18px); }
+  /* Disabled settings (v1.2 QoS dependencies): greyed out, value kept */
+  .toggle input:disabled + .toggle-slider { opacity: 0.4; cursor: not-allowed; }
+  .field input:disabled, .field select:disabled { opacity: 0.45; cursor: not-allowed; }
+  .dep-off { opacity: 0.45; }
+  .qos-warn { display: none; font-size: 11px; color: var(--amber); margin-top: 6px; }
+  /* v1.2 endpoint thinking control + endpoint test */
+  .ep-think-msg { font-size: 11px; color: var(--amber); margin-top: 6px; min-height: 0; }
+  .ep-think-msg.ok { color: var(--textdim); }
+  .ep-test-out { background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+                 font-family: var(--mono); font-size: 12px; line-height: 1.7; padding: 12px 16px;
+                 margin-top: 10px; white-space: pre-wrap; word-break: break-word; }
+  .ep-test-out .c-ok { color: var(--green); }
+  .ep-test-out .c-fail { color: var(--red); }
+  .ep-test-out .c-warn { color: var(--amber); }
+  .ep-test-out details { margin-top: 10px; }
+  .ep-test-out summary { cursor: pointer; color: var(--textdim); }
+  .ep-test-out pre { max-height: 360px; overflow: auto; margin-top: 8px; white-space: pre-wrap;
+                     word-break: break-word; color: var(--textdim); }
 
   /* Segmented 3-way control (e.g. SMTP security mode) */
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
@@ -1864,6 +1882,101 @@ HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <div class="card-title">QoS / Max Workers</div>
+    <div class="grid2">
+      <div class="field">
+        <label>Global Max Workers <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(Processing)</span></label>
+        <div class="hint">Concurrent pipeline workers across all stages — enrichment, database writes, LLM calls, and GELF shipping, not just the LLM. 1 = serial. Each worker carries one alert through the whole pipeline. You can run more workers than you have LLM endpoints/instances (extra workers raise burst capacity for the non-LLM stages and queue for an LLM slot when one is busy), but do not configure more concurrent LLM instances than workers — an LLM instance with no worker to feed it does nothing.</div>
+        <input type="number" id="max_workers" min="1" max="32" style="max-width:120px">
+      </div>
+      <div class="field" id="qos_queue_wait_wrap">
+        <label>Queue-wait threshold (seconds)</label>
+        <div class="hint">How long the oldest waiting alert may wait before burst mode starts. Leave blank to use the average timeout of the endpoints taking normal traffic.</div>
+        <input type="number" id="qos_queue_wait" min="1" max="3600" style="max-width:120px">
+        <div class="hint" id="qos_queue_wait_default" style="margin-top:6px;margin-bottom:0"></div>
+      </div>
+    </div>
+
+    <div class="card-subhead">// High severity</div>
+    <div class="toggle-row">
+      <label class="toggle"><input type="checkbox" id="qos_hs_extra" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+      <label for="qos_hs_extra">Longer timeout for high-severity alerts <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(rule level 10 and above)</span></label>
+    </div>
+    <div class="grid2">
+      <div class="field" id="qos_hs_extra_wrap">
+        <label>Extra seconds</label>
+        <div class="hint">Added to each endpoint's timeout for level 10+ alerts. Failover usually answers in 2–15 s, so this only helps if you would rather wait for the primary.</div>
+        <input type="number" id="qos_hs_extra_s" min="1" max="300" style="max-width:120px">
+      </div>
+    </div>
+
+    <div class="card-subhead">// Burst mode</div>
+    <div class="toggle-row">
+      <label class="toggle"><input type="checkbox" id="qos_burst_mode" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+      <label for="qos_burst_mode">Burst mode <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(add extra LLM workers when the queue backs up)</span></label>
+    </div>
+    <div class="field">
+      <div class="hint">Starts when the oldest waiting alert passes the queue-wait threshold with 2 or more alerts waiting. Burst workers are added on top of Max Workers. They go to the fallback endpoints, or to the cloud endpoints themselves when there is no fallback, and never past an endpoint's Max Concurrent. Failover calls are never counted against the daily limit.</div>
+    </div>
+    <div class="field" id="qos_daily_wrap">
+      <label>Daily burst-call limit</label>
+      <div class="hint">Burst calls per day. Resets at local midnight.</div>
+      <div style="display:flex;align-items:center;gap:20px">
+        <input type="number" id="qos_daily_limit" min="1" style="max-width:120px">
+        <div class="toggle-row" style="margin-bottom:0">
+          <label class="toggle"><input type="checkbox" id="qos_daily_unlimited" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+          <label for="qos_daily_unlimited">Unlimited</label>
+        </div>
+      </div>
+    </div>
+    <div class="toggle-row" id="qos_curve_row">
+      <label class="toggle"><input type="checkbox" id="qos_burst_curve" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+      <label for="qos_burst_curve">Burst curve <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(add workers gradually as the wait grows)</span></label>
+    </div>
+    <div class="field">
+      <div class="hint">Off: once burst mode starts, workers are added straight up to the endpoint's Max Concurrent (never more than the alerts waiting). On: the tiers below, each measured against the queue-wait threshold.</div>
+    </div>
+    <div id="qos_tiers_wrap">
+      <div class="grid2">
+        <div class="field">
+          <label>Tier 1: after (× threshold)</label>
+          <input type="number" id="qos_tier1_mult" min="1" step="0.5" style="max-width:120px">
+        </div>
+        <div class="field">
+          <label>Up to (burst workers)</label>
+          <input type="number" id="qos_tier1_workers" min="1" style="max-width:120px">
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>Tier 2: after (× threshold)</label>
+          <input type="number" id="qos_tier2_mult" min="1" step="0.5" style="max-width:120px">
+        </div>
+        <div class="field">
+          <label>Up to (burst workers)</label>
+          <input type="number" id="qos_tier2_workers" min="1" style="max-width:120px">
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>Tier 3: after (× threshold)</label>
+          <input type="number" id="qos_tier3_mult" min="1" step="0.5" style="max-width:120px">
+        </div>
+        <div class="field">
+          <label>Up to (burst workers)</label>
+          <div style="display:flex;align-items:center;gap:20px">
+            <input type="number" id="qos_tier3_workers" min="1" style="max-width:120px">
+            <div class="toggle-row" style="margin-bottom:0">
+              <label class="toggle"><input type="checkbox" id="qos_tier3_unlimited" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+              <label for="qos_tier3_unlimited">Unlimited</label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <div class="card-title">LLM Endpoints</div>
     <div class="field" style="margin-bottom:16px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:4px">
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:6px">
@@ -1874,14 +1987,7 @@ HTML = """<!DOCTYPE html>
         When enabled (default), every alert that passes filtering goes to a configured LLM endpoint for verdict generation, and triaged results are emailed if confidence thresholds are met. When disabled, the pipeline runs in <strong>enrichment-only mode</strong>: alerts are still enriched (host inventory, IP reputation, geo, MITRE, baseline) and shipped to Graylog with all enrichment fields, but no LLM call is made and no email is sent. Useful for evaluation phases, deployments where a separate SIEM or SOAR consumes the enriched alerts, or privacy-sensitive environments where even local LLM inference is too much. Graylog stream rules that filter on <code>_gl2_triage_complete:true</code> will not match in this mode.
       </div>
     </div>
-    <div class="grid2" style="margin-bottom:16px">
-      <div class="field">
-        <label>Global Max Workers <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(Processing)</span></label>
-        <div class="hint">Concurrent pipeline workers across all stages — enrichment, database writes, LLM calls, and GELF shipping, not just the LLM. 1 = serial. Each worker carries one alert through the whole pipeline. You can run more workers than you have LLM endpoints/instances (extra workers raise burst capacity for the non-LLM stages and queue for an LLM slot when one is busy), but do not configure more concurrent LLM instances than workers — an LLM instance with no worker to feed it does nothing.</div>
-        <input type="number" id="max_workers" min="1" max="32" style="max-width:120px">
-      </div>
-    </div>
-    <div id="endpoints-container"></div>
+    <div id="endpoints-container" oninput="updateQosState()" onchange="updateQosState()"></div>
     <div class="btn-row" style="margin-top:4px;margin-bottom:16px">
       <button class="btn btn-dim" onclick="addEndpoint('ollama')">+ Ollama</button>
       <button class="btn btn-dim" onclick="addEndpoint('gemini')">+ Gemini</button>
@@ -1891,9 +1997,11 @@ HTML = """<!DOCTYPE html>
     </div>
     <div class="field" style="margin-top:4px">
       <label>Strategy</label>
-      <select id="llm_strategy" style="max-width:200px">
+      <div class="hint">Round Robin with Fallback rotates across the endpoints not marked Round-robin fallback, and uses the marked ones, in priority order, only when the rotation fails.</div>
+      <select id="llm_strategy" style="max-width:260px" onchange="updateQosState()">
         <option value="round_robin">Round Robin</option>
         <option value="fallback">Fallback (priority order)</option>
+        <option value="round_robin_fallback">Round Robin with Fallback</option>
       </select>
     </div>
   </div>
@@ -2685,6 +2793,7 @@ function populateConfigFields(config) {
   document.getElementById('llm_enabled').checked = (l.enabled !== false);
 
   renderEndpoints(l.endpoints || []);
+  populateQosFields(config.qos);
   loadPathFields(config.paths || {}, config.logging || {});
 
   // Sources
@@ -2824,13 +2933,205 @@ function populateConfigFields(config) {
 }
 let currentEndpoints = [];
 
+// ---------------------------------------------------------------------------
+// v1.2 QoS / Max Workers card. Dependencies: a setting is greyed out (value
+// kept) unless its parent is on. Burst mode gates the curve, the daily limit
+// and the tiers; the curve gates the tiers; Unlimited gates the number next to
+// it; the queue-wait threshold is live only with burst mode; the endpoint
+// Round-robin fallback flag is live only with the Round Robin with Fallback
+// strategy.
+// ---------------------------------------------------------------------------
+const QOS_DEFAULTS = {
+  high_severity_extra_timeout: false,
+  high_severity_extra_timeout_s: 15,
+  burst_mode: false,
+  burst_max_queue_wait_s: null,
+  burst_daily_limit: 100,
+  burst_daily_unlimited: true,
+  burst_curve: false,
+  burst_tiers: [
+    { wait_multiplier: 1, workers: 1 },
+    { wait_multiplier: 2, workers: 3 },
+    { wait_multiplier: 3, workers: 10, unlimited: true },
+  ],
+};
+
+function isLocalType(type) {
+  return type === 'ollama' || type === 'llamacpp';
+}
+
+function defaultMaxConcurrent(type) {
+  // Local servers run one call at a time (-np 1); cloud default is 10.
+  return isLocalType(type) ? 1 : 10;
+}
+
+function updateConcWarn(i) {
+  const w = document.getElementById(`ep_concwarn_${i}`);
+  if (!w) return;
+  const type = document.getElementById(`ep_type_${i}`)?.value;
+  const v = parseInt(document.getElementById(`ep_concurrent_${i}`)?.value, 10);
+  w.style.display = (isLocalType(type) && v > 1) ? 'block' : 'none';
+}
+
+// Average timeout of the pool: the enabled endpoints that take normal
+// traffic. Fallback -> the priority-1 endpoint; Round Robin -> all enabled;
+// Round Robin with Fallback -> the rotation (not the RR-fallback endpoints).
+function poolAverageTimeout() {
+  const strat = document.getElementById('llm_strategy')?.value || 'round_robin';
+  const eps = currentEndpoints.map((_, i) => ({
+    enabled:  !!document.getElementById(`ep_enabled_${i}`)?.checked,
+    priority: parseInt(document.getElementById(`ep_priority_${i}`)?.value || 1, 10),
+    timeout:  parseInt(document.getElementById(`ep_timeout_${i}`)?.value || 60, 10),
+    rrfb:     !!document.getElementById(`ep_rrfb_${i}`)?.checked,
+  })).filter(e => e.enabled && !isNaN(e.timeout));
+  if (!eps.length) return null;
+  let pool;
+  if (strat === 'fallback') {
+    pool = [[...eps].sort((a, b) => a.priority - b.priority)[0]];
+  } else if (strat === 'round_robin_fallback') {
+    pool = eps.filter(e => !e.rrfb);
+    if (!pool.length) pool = eps;
+  } else {
+    pool = eps;
+  }
+  return Math.round(pool.reduce((sum, e) => sum + e.timeout, 0) / pool.length);
+}
+
+function _qosLive(id, on, wrapId) {
+  const el = document.getElementById(id);
+  if (el) el.disabled = !on;
+  const wrap = document.getElementById(wrapId || '');
+  if (wrap) wrap.classList.toggle('dep-off', !on);
+}
+
+function updateQosState() {
+  const g = id => document.getElementById(id);
+  if (!g('qos_burst_mode')) return;
+  const burst = g('qos_burst_mode').checked;
+  const curve = g('qos_burst_curve').checked;
+  const tiersLive = burst && curve;
+
+  _qosLive('qos_queue_wait', burst, 'qos_queue_wait_wrap');
+  _qosLive('qos_hs_extra_s', g('qos_hs_extra').checked, 'qos_hs_extra_wrap');
+  _qosLive('qos_burst_curve', burst, 'qos_curve_row');
+  _qosLive('qos_daily_unlimited', burst, 'qos_daily_wrap');
+  _qosLive('qos_daily_limit', burst && !g('qos_daily_unlimited').checked);
+  [1, 2, 3].forEach(n => _qosLive(`qos_tier${n}_mult`, tiersLive));
+  [1, 2].forEach(n => _qosLive(`qos_tier${n}_workers`, tiersLive));
+  _qosLive('qos_tier3_unlimited', tiersLive);
+  _qosLive('qos_tier3_workers', tiersLive && !g('qos_tier3_unlimited').checked);
+  g('qos_tiers_wrap').classList.toggle('dep-off', !tiersLive);
+
+  const rrf = g('llm_strategy')?.value === 'round_robin_fallback';
+  currentEndpoints.forEach((_, i) => {
+    _qosLive(`ep_rrfb_${i}`, rrf, `ep_rrfb_row_${i}`);
+    updateConcWarn(i);
+  });
+
+  const avg = poolAverageTimeout();
+  g('qos_queue_wait').placeholder = avg ? String(avg) : '';
+  g('qos_queue_wait_default').textContent = avg
+    ? `Blank = ${avg} s, the average timeout of the endpoints taking normal traffic.`
+    : 'Blank = the average timeout of the endpoints taking normal traffic.';
+}
+
+function populateQosFields(q) {
+  q = q || {};
+  const d = QOS_DEFAULTS;
+  const g = id => document.getElementById(id);
+  g('qos_hs_extra').checked          = q.high_severity_extra_timeout ?? d.high_severity_extra_timeout;
+  g('qos_hs_extra_s').value          = q.high_severity_extra_timeout_s ?? d.high_severity_extra_timeout_s;
+  g('qos_burst_mode').checked        = q.burst_mode ?? d.burst_mode;
+  g('qos_queue_wait').value          = q.burst_max_queue_wait_s ?? '';
+  g('qos_daily_limit').value         = q.burst_daily_limit ?? d.burst_daily_limit;
+  g('qos_daily_unlimited').checked   = q.burst_daily_unlimited ?? d.burst_daily_unlimited;
+  g('qos_burst_curve').checked       = q.burst_curve ?? d.burst_curve;
+  const tiers = Array.isArray(q.burst_tiers) ? q.burst_tiers : [];
+  [1, 2, 3].forEach(n => {
+    const t = tiers[n - 1] || {}, dt = d.burst_tiers[n - 1];
+    g(`qos_tier${n}_mult`).value    = t.wait_multiplier ?? dt.wait_multiplier;
+    g(`qos_tier${n}_workers`).value = t.workers ?? dt.workers;
+  });
+  g('qos_tier3_unlimited').checked = (tiers[2] || {}).unlimited ?? d.burst_tiers[2].unlimited;
+  updateQosState();
+}
+
+// Read the card into a qos object. Returns { qos } or { error }. Values of
+// settings that are greyed out are still saved, so switching their parent
+// back on restores them; only live settings are validated strictly.
+function readQosFields() {
+  const g = id => document.getElementById(id);
+  const d = QOS_DEFAULTS;
+  const int = id => parseInt(g(id).value, 10);
+  const num = id => parseFloat(g(id).value);
+  const burst = g('qos_burst_mode').checked;
+  const curve = g('qos_burst_curve').checked;
+  const hs    = g('qos_hs_extra').checked;
+  const unl   = g('qos_daily_unlimited').checked;
+
+  const qwRaw = g('qos_queue_wait').value.trim();
+  let qw = null;
+  if (qwRaw !== '') {
+    qw = parseInt(qwRaw, 10);
+    if (isNaN(qw) || qw < 1) {
+      if (burst) return { error: 'Queue-wait threshold must be 1 second or more, or blank for the pool average.' };
+      qw = null;
+    }
+  }
+  let hsS = int('qos_hs_extra_s');
+  if (isNaN(hsS) || hsS < 1) {
+    if (hs) return { error: 'Extra seconds for high-severity alerts must be 1 or more.' };
+    hsS = d.high_severity_extra_timeout_s;
+  }
+  let lim = int('qos_daily_limit');
+  if (isNaN(lim) || lim < 1) {
+    if (burst && !unl) return { error: 'Daily burst-call limit must be 1 or more, or tick Unlimited.' };
+    lim = d.burst_daily_limit;
+  }
+  const t3unl = g('qos_tier3_unlimited').checked;
+  const tiers = [1, 2, 3].map(n => {
+    const dt = d.burst_tiers[n - 1];
+    const m = num(`qos_tier${n}_mult`), w = int(`qos_tier${n}_workers`);
+    const badMult = isNaN(m) || m < 1;
+    // Tier 3's worker count is not used while its Unlimited box is ticked.
+    const badWorkers = (isNaN(w) || w < 1) && !(n === 3 && t3unl);
+    return { n, badMult, badWorkers,
+             m: badMult ? dt.wait_multiplier : m,
+             w: (isNaN(w) || w < 1) ? dt.workers : w };
+  });
+  if (burst && curve) {
+    for (const t of tiers) {
+      if (t.badMult || t.badWorkers) {
+        return { error: `Burst curve tier ${t.n}: the multiplier must be 1 or more and the worker count a whole number of 1 or more.` };
+      }
+    }
+    if (!(tiers[0].m < tiers[1].m && tiers[1].m < tiers[2].m)) {
+      return { error: 'Burst curve: each tier must start at a larger multiple of the threshold than the tier before it.' };
+    }
+  }
+  return { qos: {
+    high_severity_extra_timeout: hs,
+    high_severity_extra_timeout_s: hsS,
+    burst_mode: burst,
+    burst_max_queue_wait_s: qw,
+    burst_daily_limit: lim,
+    burst_daily_unlimited: unl,
+    burst_curve: curve,
+    burst_tiers: [
+      { wait_multiplier: tiers[0].m, workers: tiers[0].w },
+      { wait_multiplier: tiers[1].m, workers: tiers[1].w },
+      { wait_multiplier: tiers[2].m, workers: tiers[2].w, unlimited: t3unl },
+    ],
+  } };
+}
+
 function addEndpoint(type) {
   const defaults = {
     ollama:   { name: 'new-ollama', type: 'ollama', model: 'gemma4:26b', url: 'http://127.0.0.1:11434', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, keep_alive: -1, anonymize: false, max_concurrent: 1 },
-    gemini:   { name: 'gemini-2.5-flash', type: 'gemini', model: 'gemini-2.5-flash', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 3 },
-    llamacpp: { name: 'new-llamacpp', type: 'llamacpp', model: 'gemma4:26b', url: 'http://127.0.0.1:8080', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: false },
-    openai:     { name: 'gpt-4o', type: 'openai', model: 'gpt-4o', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 2 },
-    anthropic:  { name: 'claude-haiku', type: 'anthropic', model: 'claude-haiku-4-5', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 3 },
+    gemini:   { name: 'gemini-2.5-flash', type: 'gemini', model: 'gemini-2.5-flash', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 10 },
+    llamacpp: { name: 'new-llamacpp', type: 'llamacpp', model: 'gemma4:26b', url: 'http://127.0.0.1:8080', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: false, max_concurrent: 1 },
+    openai:     { name: 'gpt-4o-mini', type: 'openai', model: 'gpt-4o-mini', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 10 },
+    anthropic:  { name: 'claude-haiku', type: 'anthropic', model: 'claude-haiku-5-5', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 10 },
   };
   currentEndpoints.push(defaults[type] || defaults.ollama);
   renderEndpoints(currentEndpoints);
@@ -2868,7 +3169,7 @@ function renderEndpoints(endpoints) {
         </div>
         <div class="field">
           <label>Type</label>
-          <select id="ep_type_${i}">
+          <select id="ep_type_${i}" onchange="updateConcWarn(${i}); epTypeChanged(${i})">
             <option value="ollama" ${type==='ollama'?'selected':''}>Ollama</option>
             <option value="gemini" ${type==='gemini'?'selected':''}>Gemini</option>
             <option value="openai" ${type==='openai'?'selected':''}>OpenAI</option>
@@ -2880,10 +3181,11 @@ function renderEndpoints(endpoints) {
       <div class="grid2">
         <div class="field">
           <label>Model</label>
-          <input type="text" id="ep_model_${i}" value="${escapeHtml(ep.model || '')}">
+          <input type="text" id="ep_model_${i}" value="${escapeHtml(ep.model || '')}" list="ep_models_dl_${i}" autocomplete="off" oninput="epCheckSoon(${i})">
+          <datalist id="ep_models_dl_${i}"></datalist>
         </div>
         <div class="field">
-          <label>${(type==='gemini'||type==='openai'||type==='anthropic') ? 'API Key' : 'URL'}</label>
+          <label id="ep_url_label_${i}">${(type==='gemini'||type==='openai'||type==='anthropic') ? 'API Key' : 'URL'}</label>
           <input type="${(type==='gemini'||type==='openai'||type==='anthropic')?'password':'text'}" id="ep_url_${i}" value="${escapeHtml((type==='gemini'||type==='openai'||type==='anthropic') ? (ep.api_key||'') : (ep.url||''))}">
         </div>
       </div>
@@ -2898,8 +3200,9 @@ function renderEndpoints(endpoints) {
         </div>
         <div class="field">
           <label>Max Concurrent</label>
-          <div class="hint" style="font-size:10px">API rate limit throttle</div>
-          <input type="number" id="ep_concurrent_${i}" value="${escapeHtml(ep.max_concurrent ?? 1)}" min="1" max="20">
+          <div class="hint" style="font-size:10px">Most calls to this endpoint at once. Local: match llama.cpp -np / Ollama parallel (1). Cloud: provider rate limit.</div>
+          <input type="number" id="ep_concurrent_${i}" value="${escapeHtml(ep.max_concurrent ?? defaultMaxConcurrent(type))}" min="1" oninput="updateConcWarn(${i})">
+          <div class="qos-warn" id="ep_concwarn_${i}">Local servers usually run one call at a time. Above 1, extra calls queue inside the server and can hit the timeout. Match llama.cpp -np / Ollama parallel.</div>
         </div>
       </div>
       <div class="toggle-row">
@@ -2907,10 +3210,304 @@ function renderEndpoints(endpoints) {
         <span class="toggle-slider"></span></label>
         <label>Anonymize prompts sent to cloud endpoint</label>
       </div>
+      <div class="toggle-row" id="ep_rrfb_row_${i}">
+        <label class="toggle"><input type="checkbox" id="ep_rrfb_${i}" ${ep.rr_fallback ? 'checked' : ''}>
+        <span class="toggle-slider"></span></label>
+        <label for="ep_rrfb_${i}">Round-robin fallback <span style="color:var(--textdim);font-size:10px">(only with the Round Robin with Fallback strategy: kept out of the rotation, used when it fails)</span></label>
+      </div>
+      <div class="grid2" id="ep_think_row_${i}" style="margin-top:12px">
+        <div class="field" id="ep_think_field_${i}">
+          <label for="ep_thinking_${i}">Extended thinking / reasoning</label>
+          <select id="ep_thinking_${i}" onchange="epCheckNow(${i})"></select>
+          <div class="hint" style="font-size:10px">Off: faster answers and lower API cost (thinking is billed as output). In our testing with Claude Haiku 5.5, fewer alerts were marked NOTE with thinking off. On: the model reasons before answering. Not every model can turn thinking off; the message below says when.</div>
+        </div>
+        <div class="field" id="ep_newmodel_field_${i}">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;letter-spacing:0">
+            <input type="checkbox" id="ep_newmodel_${i}" ${ep.new_model === true ? 'checked' : ''} onchange="epNewModelChanged(${i})" style="cursor:pointer;width:auto">
+            <span>New model (not on the supported list)</span>
+          </label>
+          <div class="hint" style="font-size:10px">For a model newer than this jrSOCtriage release.</div>
+        </div>
+      </div>
+      <div class="ep-think-msg" id="ep_think_msg_${i}"></div>
+      <div class="btn-row" style="margin-top:10px">
+        <button class="btn btn-green" id="ep_test_btn_${i}" onclick="testEndpoint(${i})">Test endpoint</button>
+        <span class="hint" style="font-size:10px;align-self:center">Sends one made-up alert with this card's current settings (saved or not). One billed call; asks for your authenticator code.</span>
+      </div>
+      <div class="ep-test-out" id="ep_test_out_${i}" style="display:none"></div>
     </div>`;
   });
   // Store endpoint count for save
   container.dataset.count = endpoints.length;
+  updateQosState();
+  epThink = endpoints.map(() => ({ save_ok: true, state: null, message: null, seq: 0 }));
+  endpoints.forEach((_, i) => { epLoadModels(i); epCheckNow(i); });
+}
+
+// ---------------------------------------------------------------------------
+// v1.2 thinking / reasoning control (2026-12-16). The interface asks
+// model_support.py (the same list llm_caller enforces) on every change of
+// Type, Model, the thinking dropdown or the New model box - no save, no
+// reload. Save is blocked only when New model is unticked and the chosen
+// setting isn't supported (Kevin decided 2026-12-16).
+// ---------------------------------------------------------------------------
+let epThink = [];
+const _epModelCache = {};
+const _epCheckTimers = {};
+const EP_THINK_LABELS = { adaptive: 'On (model default)', disabled: 'Off', between_tools: 'Off - between tools' };
+const EP_NEW_MODEL_WARNING = 'New model means you have found a model that is not on jrSOCtriage\\'s supported list and researched what it can do. You are responsible for getting the model name right and for knowing which thinking settings it supports. jrSOCtriage sends what you choose and shows any error the provider returns.';
+
+function epCardType(i) {
+  return document.getElementById(`ep_type_${i}`)?.value || 'ollama';
+}
+
+async function epLoadModels(i) {
+  const type = epCardType(i);
+  const dl = document.getElementById(`ep_models_dl_${i}`);
+  if (!dl) return;
+  dl.innerHTML = '';
+  if (type !== 'anthropic' && type !== 'openai' && type !== 'gemini') return;
+  try {
+    if (!_epModelCache[type]) {
+      const res = await authFetch('/api/known-models?type=' + encodeURIComponent(type));
+      _epModelCache[type] = (await res.json()).models || [];
+    }
+    let html = '';
+    _epModelCache[type].forEach(m => {
+      let label = m.label + ' - ' + m.hint;
+      if (m.tested) label += ' - tested with jrSOCtriage';
+      if (m.untested) label += ' - untested';
+      html += `<option value="${escapeHtml(m.id)}">${escapeHtml(label)}</option>`;
+    });
+    dl.innerHTML = html;
+  } catch (_) { /* the list only suggests; typing still works */ }
+}
+
+function epTypeChanged(i) {
+  const type = epCardType(i);
+  const cloud = (type === 'gemini' || type === 'openai' || type === 'anthropic');
+  const lbl = document.getElementById(`ep_url_label_${i}`);
+  const inp = document.getElementById(`ep_url_${i}`);
+  if (lbl) lbl.textContent = cloud ? 'API Key' : 'URL';
+  if (inp) inp.type = cloud ? 'password' : 'text';
+  epLoadModels(i);
+  epCheckNow(i);
+}
+
+function epNewModelChanged(i) {
+  const box = document.getElementById(`ep_newmodel_${i}`);
+  if (box && box.checked && !confirm(EP_NEW_MODEL_WARNING)) box.checked = false;
+  epCheckNow(i);
+}
+
+function epCheckSoon(i) {
+  clearTimeout(_epCheckTimers[i]);
+  _epCheckTimers[i] = setTimeout(() => epCheckNow(i), 300);
+}
+
+async function epCheckNow(i) {
+  const st = epThink[i];
+  if (!st) return;
+  const seq = ++st.seq;
+  const type = epCardType(i);
+  const model = document.getElementById(`ep_model_${i}`)?.value || '';
+  const sel = document.getElementById(`ep_thinking_${i}`);
+  const box = document.getElementById(`ep_newmodel_${i}`);
+  const stored = currentEndpoints[i] || {};
+  // The value to check: what the dropdown shows, or on first render what
+  // config.json has (no key -> let the model's default decide).
+  let cur = (sel && sel.options.length) ? sel.value : (stored.thinking || '');
+  const isLocal = (type === 'ollama' || type === 'llamacpp');
+  const newModel = !!(box && box.checked) && !isLocal && type !== 'gemini';
+  const q = '/api/thinking-support?type=' + encodeURIComponent(type)
+          + '&model=' + encodeURIComponent(model)
+          + '&thinking=' + encodeURIComponent(cur)
+          + '&effort=' + encodeURIComponent(stored.effort || '')
+          + '&new_model=' + (newModel ? '1' : '0');
+  let r;
+  try {
+    r = await (await authFetch(q)).json();
+  } catch (_) {
+    r = { available: false };
+  }
+  if (seq !== st.seq) return;  // a newer check started while this one ran
+  epApplyCheck(i, r, cur, type, isLocal);
+}
+
+function epApplyCheck(i, r, cur, type, isLocal) {
+  const st = epThink[i];
+  const sel = document.getElementById(`ep_thinking_${i}`);
+  const msg = document.getElementById(`ep_think_msg_${i}`);
+  const field = document.getElementById(`ep_think_field_${i}`);
+  const nmField = document.getElementById(`ep_newmodel_field_${i}`);
+  if (!sel || !msg) return;
+  // The New model box only applies to the checked providers: local servers
+  // are always "New model" and Gemini has no thinking control.
+  if (nmField) nmField.style.display = (type === 'anthropic' || type === 'openai') ? '' : 'none';
+  if (!r.available) {
+    st.save_ok = true; st.state = 'unavailable';
+    if (field) field.style.display = '';
+    msg.className = 'ep-think-msg';
+    msg.textContent = "Can't check this model right now - the pipeline still checks it at start-up.";
+    return;
+  }
+  st.state = r.state; st.save_ok = r.save_ok !== false; st.message = r.message;
+  const choices = r.choices || [];
+  if (!choices.length) {
+    if (field) field.style.display = 'none';
+    sel.innerHTML = '';
+  } else {
+    if (field) field.style.display = '';
+    let chosen = cur || r.default || 'adaptive';
+    let html = '';
+    choices.forEach(v => {
+      html += `<option value="${v}">${EP_THINK_LABELS[v] || v}</option>`;
+    });
+    if (chosen && !choices.includes(chosen)) {
+      html += `<option value="${escapeHtml(chosen)}">${escapeHtml(EP_THINK_LABELS[chosen] || chosen)} - not available for this model</option>`;
+    }
+    sel.innerHTML = html;
+    sel.value = chosen;
+  }
+  let text = r.message || '';
+  if (r.suggestions && r.suggestions.length) text += (text ? ' ' : '') + 'Did you mean ' + r.suggestions[0] + '?';
+  if (r.tested) text = (text ? text + ' ' : '') + 'Tested with jrSOCtriage.';
+  if (r.untested) text = (text ? text + ' ' : '') + 'Not tested with jrSOCtriage.';
+  if (r.state === 'new_model') text = EP_NEW_MODEL_WARNING;
+  msg.textContent = text;
+  msg.className = 'ep-think-msg' + ((r.state === 'can_toggle' || r.state === 'no_thinking') && st.save_ok ? ' ok' : '');
+}
+
+// The endpoint exactly as Save writes it: the stored entry (so keys the
+// card doesn't show - effort, a custom OpenAI url - survive), overwritten
+// by the card's fields. Used by saveConfig and the Test endpoint button.
+function readEndpointCard(i) {
+  const type = epCardType(i);
+  const ep = {
+    ...(currentEndpoints[i] || {}),
+    name: document.getElementById(`ep_name_${i}`)?.value,
+    type: type,
+    model: document.getElementById(`ep_model_${i}`)?.value,
+    enabled: document.getElementById(`ep_enabled_${i}`)?.checked,
+    priority: parseInt(document.getElementById(`ep_priority_${i}`)?.value || 1),
+    timeout_seconds: parseInt(document.getElementById(`ep_timeout_${i}`)?.value || 60),
+    max_concurrent: parseInt(document.getElementById(`ep_concurrent_${i}`)?.value || defaultMaxConcurrent(type)),
+    anonymize: document.getElementById(`ep_anon_${i}`)?.checked || false,
+    rr_fallback: document.getElementById(`ep_rrfb_${i}`)?.checked || false,
+  };
+  if (['gemini','openai','anthropic'].includes(type)) {
+    ep.api_key = document.getElementById(`ep_url_${i}`)?.value;
+  } else {
+    ep.url = document.getElementById(`ep_url_${i}`)?.value;
+    ep.keep_alive = -1;
+  }
+  const sel = document.getElementById(`ep_thinking_${i}`);
+  const field = document.getElementById(`ep_think_field_${i}`);
+  if (sel && sel.options.length && field && field.style.display !== 'none') {
+    ep.thinking = sel.value;
+  }
+  const box = document.getElementById(`ep_newmodel_${i}`);
+  if ((type === 'anthropic' || type === 'openai') && box && box.checked) {
+    ep.new_model = true;
+  } else {
+    delete ep.new_model;
+  }
+  return ep;
+}
+
+// ---------------------------------------------------------------------------
+// Test endpoint (v1.2): one synthetic alert through llm_caller's own call
+// path, run by the server under /usr/bin/python3. Asks for the current
+// authenticator code first (Kevin: "Add enter totp because requests cost
+// money."). The API key never appears in the result (stripped twice).
+// ---------------------------------------------------------------------------
+async function testEndpoint(i) {
+  const btn = document.getElementById(`ep_test_btn_${i}`);
+  const out = document.getElementById(`ep_test_out_${i}`);
+  if (!btn || !out) return;
+  const ep = readEndpointCard(i);
+  const code = prompt('Test ' + (ep.name || 'endpoint') + ': this sends one billed call to ' + (ep.model || 'the model') + '.\\n\\nEnter the current 6-digit code from your authenticator app:');
+  if (code === null) return;
+  btn.disabled = true;
+  out.style.display = 'block';
+  out.textContent = '[ Testing ' + (ep.name || 'endpoint') + ' (' + (ep.model || '') + ') ... ]';
+  let r;
+  try {
+    const res = await authFetch('/api/llm-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint: ep, totp: code.trim() }),
+    });
+    r = await res.json();
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  } finally {
+    btn.disabled = false;
+  }
+  epRenderTest(out, r);
+}
+
+function epRenderTest(out, r) {
+  const NL = String.fromCharCode(10);
+  let html = '';
+  // The settings the test actually used, first, so they can be compared
+  // with the card (Kevin, 2026-12-17).
+  if (r.tested) {
+    const t = r.tested;
+    html += '<span style="color:var(--textdim)">Settings tested</span>' + NL;
+    html += '  Name: ' + escapeHtml(t.name) + '   Type: ' + escapeHtml(t.type) + NL;
+    html += '  Model: ' + escapeHtml(t.model) + NL;
+    html += '  Endpoint: ' + escapeHtml(t.endpoint) + '   Timeout: ' + escapeHtml(t.timeout_seconds) + ' s' + NL;
+    html += '  Thinking: ' + escapeHtml(EP_THINK_LABELS[t.thinking] || t.thinking);
+    if (t.effort) html += '   Effort: ' + escapeHtml(t.effort);
+    html += '   New model: ' + (t.new_model ? 'yes' : 'no') + NL + NL;
+  }
+  if (r.error) {
+    html += `<span class="c-fail">x ${escapeHtml(r.error)}</span>` + NL;
+  }
+  (r.checks || []).forEach(c => {
+    const cls = c.status === 'ok' ? 'c-ok' : (c.status === 'warn' ? 'c-warn' : 'c-fail');
+    const mark = c.status === 'ok' ? 'OK  ' : (c.status === 'warn' ? 'WARN' : 'FAIL');
+    html += `<span class="${cls}">${mark} ${escapeHtml(c.name)}</span>` + (c.detail ? ' - ' + escapeHtml(c.detail) : '') + NL;
+  });
+  if (r.checks) {
+    const think = r.thinking || {};
+    html += NL + 'Thinking sent: ' + escapeHtml(think.sent || 'model default');
+    if (think.fields && Object.keys(think.fields).length) html += ' ' + escapeHtml(JSON.stringify(think.fields));
+    html += NL;
+    (think.notes || []).forEach(n => { html += `<span class="c-warn">${escapeHtml(n)}</span>` + NL; });
+    if (r.elapsed_s !== undefined) html += 'Response time: ' + escapeHtml(r.elapsed_s) + ' s';
+    if (r.out_tokens !== null && r.out_tokens !== undefined) html += ' - output tokens: ' + escapeHtml(r.out_tokens);
+    if (r.thinking_amount !== null && r.thinking_amount !== undefined) html += ' - thinking: ' + escapeHtml(r.thinking_amount) + ' ' + escapeHtml(r.thinking_unit || '');
+    if (r.retries) html += ' - retries: ' + escapeHtml(r.retries);
+    html += NL;
+    if (r.ok) html += NL + '<span class="c-ok">Test passed. Save and restart the pipeline to use these settings.</span>' + NL;
+  }
+  if (r.request || r.response) {
+    const parts = [];
+    if (r.request) {
+      parts.push('REQUEST  ' + r.request.method + ' ' + r.request.url);
+      Object.entries(r.request.headers || {}).forEach(([k, v]) => parts.push(k + ': ' + v));
+      parts.push('');
+      parts.push(JSON.stringify(r.request.body, null, 2));
+      parts.push('');
+    }
+    if (r.response) {
+      parts.push('RESPONSE  HTTP ' + (r.response.status === null ? '(none)' : r.response.status) + (r.response.error ? '  ' + r.response.error : ''));
+      Object.entries(r.response.headers || {}).forEach(([k, v]) => parts.push(k + ': ' + v));
+      parts.push('');
+      let body = r.response.body || '';
+      try { body = JSON.stringify(JSON.parse(body), null, 2); } catch (_) { /* not JSON - show as is */ }
+      parts.push(body);
+    }
+    if ((r.log || []).length) {
+      parts.push('');
+      parts.push('LOG');
+      r.log.forEach(l => parts.push(l));
+    }
+    html += `<details><summary>Request and response (API key removed)</summary><pre>${escapeHtml(parts.join(NL))}</pre></details>`;
+  }
+  out.innerHTML = html;
 }
 
 async function generatePaths() {
@@ -2958,30 +3555,31 @@ async function loadDefaults() {
 }
 
 async function saveConfig() {
+  const _qosRead = readQosFields();
+  if (_qosRead.error) {
+    showStatus('[ERR] ' + _qosRead.error, 'err', activeConfigStatusId());
+    return;
+  }
   const epCount = currentEndpoints.length;
   const endpoints = [];
   for (let i = 0; i < epCount; i++) {
-    const type = document.getElementById(`ep_type_${i}`)?.value || 'ollama';
-    const ep = {
-      name: document.getElementById(`ep_name_${i}`)?.value,
-      type: type,
-      model: document.getElementById(`ep_model_${i}`)?.value,
-      enabled: document.getElementById(`ep_enabled_${i}`)?.checked,
-      priority: parseInt(document.getElementById(`ep_priority_${i}`)?.value || 1),
-      timeout_seconds: parseInt(document.getElementById(`ep_timeout_${i}`)?.value || 60),
-      max_concurrent: parseInt(document.getElementById(`ep_concurrent_${i}`)?.value || 1),
-      anonymize: document.getElementById(`ep_anon_${i}`)?.checked || false,
-    };
-    if (['gemini','openai','anthropic'].includes(type)) {
-      ep.api_key = document.getElementById(`ep_url_${i}`)?.value;
-    } else {
-      ep.url = document.getElementById(`ep_url_${i}`)?.value;
-      ep.keep_alive = -1;
+    // v1.2: block Save only when New model is unticked and the thinking
+    // setting isn't supported for this model (Kevin decided 2026-12-16).
+    const st = epThink[i];
+    if (st && st.save_ok === false) {
+      const nm = document.getElementById(`ep_name_${i}`)?.value || ('endpoint ' + (i + 1));
+      showStatus('[ERR] ' + nm + ': ' + (st.message || 'this thinking setting is not supported for this model.'), 'err', activeConfigStatusId());
+      return;
     }
-    endpoints.push(ep);
+    // Start from the stored endpoint so keys the card doesn't show survive
+    // (before 1.2 a save deleted thinking, effort and a custom OpenAI url).
+    endpoints.push(readEndpointCard(i));
   }
 
   config.processing = {
+    // Keep processing keys the form doesn't show (e.g. sensor_agent_names);
+    // before 1.2 a save dropped them.
+    ...(config.processing || {}),
     poll_interval_seconds: parseInt(document.getElementById('poll_interval').value),
     max_workers: parseInt(document.getElementById('max_workers').value || 1),
     dedup_silence_seconds: parseInt(document.getElementById('dedup_silence').value),
@@ -3014,6 +3612,10 @@ async function saveConfig() {
     strategy: document.getElementById('llm_strategy').value,
     endpoints
   };
+  config.qos = { ...(config.qos || {}), ..._qosRead.qos };
+  // Severity ordering was dropped from 1.2 (Kevin, 2026-12-11): remove the
+  // key a pre-release build of this card may have written.
+  delete config.qos.severity_ordering;
 
   // Build paths section — only include non-empty values
   const pathFields = {
@@ -5588,6 +6190,18 @@ def _default_config_template():
             "enabled": True, "strategy": "round_robin",
             "endpoints": []
         },
+        # v1.2 QoS. All off by default; 1.1.x pipelines ignore this section.
+        "qos": {
+            "high_severity_extra_timeout": False, "high_severity_extra_timeout_s": 15,
+            "burst_mode": False, "burst_max_queue_wait_s": None,
+            "burst_daily_limit": 100, "burst_daily_unlimited": True,
+            "burst_curve": False,
+            "burst_tiers": [
+                {"wait_multiplier": 1, "workers": 1},
+                {"wait_multiplier": 2, "workers": 3},
+                {"wait_multiplier": 3, "workers": 10, "unlimited": True}
+            ]
+        },
         "email": {
             "enabled": False, "smtp_host": "smtp.gmail.com", "smtp_port": 587,
             "use_tls": True, "smtp_security": "starttls", "username": "", "password": "",
@@ -5987,6 +6601,144 @@ def api_test_email():
                         "output": "Test timed out after 30s (SMTP connection hung?)."})
     except Exception as e:
         return jsonify({"ok": False, "output": f"Failed to run test: {e}"})
+
+
+# ---------------------------------------------------------------------------
+# v1.2 thinking / reasoning control and LLM endpoint test (2026-12-16)
+#
+# model_support.py is the one list of known models; llm_caller enforces it,
+# and the interface imports the same file for the live check while typing
+# (Kevin decided 2026-12-16). It is standard-library only, so it imports in
+# this venv; llm_caller itself can't (it needs requests), which is why the
+# endpoint test shells out to /usr/bin/python3 like every other interface
+# shell-out. If model_support can't be imported, the live check reports
+# "can't check this model" and llm_caller still protects the pipeline.
+# ---------------------------------------------------------------------------
+try:
+    import model_support as _model_support
+except Exception as _ms_err:
+    _model_support = None
+    logger.warning(f"model_support could not be imported - live model check off: {_ms_err}")
+
+# One endpoint test at a time across the whole interface: each test is a
+# billed provider call and a root child process. Non-blocking acquire - a
+# second request is refused, never queued.
+_llm_test_lock = threading.Lock()
+
+
+def _strip_secret(obj, secret):
+    """Replace every occurrence of secret in strings inside obj (dicts, lists,
+    strings). Second layer behind llm_test.py's own stripping."""
+    if not secret or len(secret) < 8:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(secret, "[API key removed]")
+    if isinstance(obj, dict):
+        return {_strip_secret(k, secret): _strip_secret(v, secret) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_strip_secret(v, secret) for v in obj]
+    return obj
+
+
+@app.route("/api/thinking-support")
+@require_auth
+def api_thinking_support():
+    """Live check for the endpoint card: what this model can do with thinking
+    / reasoning, which dropdown values to offer, and whether the chosen value
+    must block Save (Kevin: "Only blocks save if no new checkbox and invalid
+    setting.")."""
+    if _model_support is None:
+        return jsonify({"available": False})
+    args = request.args
+    thinking = args.get("thinking") or None
+    effort = args.get("effort") or None
+    new_model = args.get("new_model") in ("1", "true", "yes")
+    try:
+        res = _model_support.thinking_support(
+            args.get("type", ""), (args.get("model") or "")[:200],
+            thinking=thinking, effort=effort, new_model=new_model)
+    except Exception as e:
+        return jsonify({"available": False, "error": str(e)})
+    res["available"] = True
+    return jsonify(res)
+
+
+@app.route("/api/known-models")
+@require_auth
+def api_known_models():
+    """The supported-model list for the pick-or-type Model field."""
+    if _model_support is None:
+        return jsonify({"available": False, "models": []})
+    return jsonify({"available": True,
+                    "models": _model_support.known_models(request.args.get("type", ""))})
+
+
+@app.route("/api/llm-test", methods=["POST"])
+@require_auth
+def api_llm_test():
+    """Test one endpoint card's current (unsaved) settings with one synthetic
+    alert. Requires the current TOTP code (Kevin, 2026-12-16: "Add enter totp
+    because requests cost money."), checked with the login's own replay-guarded
+    verifier and rate-limited in its own bucket. Runs llm_test.py under
+    /usr/bin/python3 (the pipeline's interpreter) with the card's values on
+    stdin - never in argv, where every user could read them in ps. The API key
+    is stripped from the result twice: by llm_test.py and here."""
+    data, err = get_request_json_or_error()
+    if err:
+        return err
+    if not isinstance(data, dict) or not isinstance(data.get("endpoint"), dict):
+        return jsonify({"ok": False, "error": "Request must include the endpoint's settings."})
+    ep = data["endpoint"]
+    totp = str(data.get("totp") or "").strip()
+    username = session.get("username", "")
+    secret = str(ep.get("api_key") or "").strip()
+
+    if not re.fullmatch(r"\d{6}", totp):
+        return jsonify({"ok": False, "error": "Enter the 6-digit code from your authenticator app."})
+    rate_key = _login_rate_key(request.remote_addr or "unknown", "llm-test:" + username)
+    allowed, rl_msg = _check_login_rate_limit(rate_key)
+    if not allowed:
+        return jsonify({"ok": False, "error": rl_msg.replace("login attempts", "tests")})
+    user = get_user(username)
+    totp_ok = bool(user) and _verify_totp_no_replay(username, user.get("totp_secret", ""), totp)
+    _record_login_result(rate_key, totp_ok)
+    if not totp_ok:
+        return jsonify({"ok": False, "error": "Authenticator code not accepted (wrong, expired, or "
+                                              "already used - each code works once; wait for the next one)."})
+
+    if not _llm_test_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "error": "Another endpoint test is running. Try again when it finishes."})
+    try:
+        try:
+            ep_timeout = max(5, min(int(ep.get("timeout_seconds", 60)), 300))
+        except (TypeError, ValueError):
+            ep_timeout = 60
+        logger.info(f"LLM endpoint test by user:{username} type={str(ep.get('type'))[:20]} "
+                    f"model={str(ep.get('model'))[:100]}")
+        try:
+            result = subprocess.run(
+                ["/usr/bin/python3", os.path.join(_INSTALL_DIR, "llm_test.py")],
+                cwd=_INSTALL_DIR,
+                input=json.dumps({"endpoint": ep}),
+                capture_output=True, text=True,
+                # The card's timeout, plus llm_caller's 30 s retry budget for
+                # cloud 429/5xx, plus start-up margin.
+                timeout=ep_timeout + 45,
+            )
+        except subprocess.TimeoutExpired:
+            return jsonify({"ok": False, "error": f"The test didn't finish within {ep_timeout + 45} s "
+                                                  f"and was stopped."})
+        try:
+            out = json.loads(result.stdout or "")
+        except ValueError:
+            tail = ((result.stderr or "") + (result.stdout or ""))[-600:]
+            return jsonify(_strip_secret({"ok": False, "error": "The test script failed to run: " + tail},
+                                         secret))
+        return jsonify(_strip_secret(out, secret))
+    except Exception as e:
+        return jsonify(_strip_secret({"ok": False, "error": f"Failed to run test: {e}"}, secret))
+    finally:
+        _llm_test_lock.release()
 
 
 @app.route("/api/restart", methods=["POST"])

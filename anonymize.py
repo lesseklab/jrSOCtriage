@@ -1068,13 +1068,23 @@ def deanonymize_response(response_text, reverse_lookup):
     if not reverse_lookup or not response_text:
         return response_text
 
-    text = response_text
-    # Sort longest alias first to avoid partial matches
-    for alias in sorted(reverse_lookup.keys(), key=len, reverse=True):
-        original = reverse_lookup[alias]
-        if alias in text:
-            text = text.replace(alias, original)
-
+    # v1.2: case-insensitive restore. Aliases are minted lowercase ("host-p",
+    # "user3", "corp1.internal"), but a model that starts a sentence with one
+    # writes "Host-p", and the old plain, case-sensitive str.replace left that
+    # alias in the operator-visible answer (seen with GPT-6 Luna and Gemini 3.8
+    # Flash, 2026-12-18). Not a leak to the cloud - the real name never left -
+    # but the answer no longer said which host.
+    #
+    # Same single-pass matcher as the forward direction (_substitute): one
+    # alternation, longest alias first, word boundaries on both ends, exact
+    # match tried before the case-folded one. The boundaries are also an
+    # improvement over the old substring replace, which could rewrite the
+    # front of a longer address ("10.0.0.2" inside "10.0.0.25"). The original
+    # is restored exactly as it appeared in the prompt; the model's
+    # capitalization of the alias is not carried over.
+    #
+    # Pure function, no shared state - free-thread safe, no lock.
+    text, _ = _substitute(response_text, reverse_lookup, case_sensitive=False)
     return text
 
 

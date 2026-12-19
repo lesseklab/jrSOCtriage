@@ -33,7 +33,21 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
+import burst as _burst_mod   # v1.2 burst mode (module-level: no import on the worker path)
+
 logger = logging.getLogger(__name__)
+
+
+class _HeldAlert:
+    """v1.2 burst trigger (Kevin, 2026-12-14): one per regular pool worker.
+    t = arrival time (_jrsoc_received_t) of the alert the worker is on, or
+    None. Written only by its own worker (pickup / finally); read by the
+    burst controller once a second. No lock: a stale read only moves the
+    burst trigger by one tick."""
+    __slots__ = ("t",)
+
+    def __init__(self):
+        self.t = None
 
 # ---------------------------------------------------------------------------
 # Graceful shutdown
@@ -71,7 +85,7 @@ faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
 # Pipeline - process one alert
 # ---------------------------------------------------------------------------
 
-def process_alert(alert, config, hosts_data, conn, ntopng_session=None, rules=None, db_lock=None, lag_state=None):
+def process_alert(alert, config, hosts_data, conn, ntopng_session=None, rules=None, db_lock=None, lag_state=None, llm_route=None):
     """
     Run the full pipeline for a single alert.
     Safe to call from multiple threads — each thread gets its own DB connection.
@@ -88,6 +102,10 @@ def process_alert(alert, config, hosts_data, conn, ntopng_session=None, rules=No
     the call_llm() invocation. Optional so process_alert remains
     callable from contexts that don't need lag observability (tests,
     one-shot reprocessing).
+
+    llm_route (v1.2): the burst worker's BurstWorkerHandle when a burst
+    worker runs this alert — its LLM call goes to the burst targets unless
+    the daily burst limit has been reached. None for regular workers.
     """
     if db_lock is None:
         db_lock = threading.Lock()  # fallback for single-threaded use
@@ -122,7 +140,7 @@ def process_alert(alert, config, hosts_data, conn, ntopng_session=None, rules=No
         return _process_alert_inner(
             alert, config, hosts_data, thread_conn,
             ntopng_session=ntopng_session, rules=rules, db_lock=db_lock,
-            lag_state=lag_state,
+            lag_state=lag_state, llm_route=llm_route,
         )
     finally:
         try:
@@ -133,11 +151,11 @@ def process_alert(alert, config, hosts_data, conn, ntopng_session=None, rules=No
 
 def _process_alert_inner(alert, config, hosts_data, thread_conn,
                          ntopng_session=None, rules=None, db_lock=None,
-                         lag_state=None):
+                         lag_state=None, llm_route=None):
     """Inner pipeline - thread_conn lifecycle is owned by the caller."""
 
     from ingest import safe_get
-    from enrich import enrich_alert
+    from enrich import enrich_pre_dedup, enrich_post_dedup
     from database import record_alert, calculate_baseline
     from database import record_window_open, record_window_close
     from database import enqueue_window_close
@@ -191,10 +209,17 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
         if jitter_ms > 0:
             time.sleep(random.uniform(0.0, jitter_ms / 1000.0))
 
-    # --- Step 1: Enrich (needed for dedup key and DB record) ---
-    # Bracketed as the "enrich" stage. enrich_alert runs on EVERY alert and
-    # can block a worker for the duration of a DNS/external lookup (PTR,
-    # rdns, geoip, abuse). Before this bracket, enrich ran OUTSIDE all stage
+    # --- Step 1: Pre-dedup enrichment (dedup key only) ---
+    # v1.2 (Kevin decided 2026-12-15: "virus total should not be running
+    # pre-dedup" ... "anything running pre-dedup is ~90* more expensive"):
+    # only what dedup needs runs here — canonical hostname (hosts.json,
+    # LOAC carve-out, cached PTR), dedup_key, gl2_rule_id. All network
+    # enrichment (external IPs, VirusTotal/OTX, KEV, EPSS, whois, geoip)
+    # moved to enrich_post_dedup below, survivors only. Before this, a
+    # 500x registry storm held 64 of 85 workers in vt_lookup for alerts
+    # that were then deduplicated, starving dedup itself.
+    # Bracketed as the "enrich" stage. enrich_pre_dedup runs on EVERY alert
+    # and can block a worker on an uncached PTR lookup. Before this bracket, enrich ran OUTSIDE all stage
     # instrumentation: a worker slow/stuck here registered as stage_worker_run
     # active but in NO stage, which (a) was a [LAG] blind spot and (b) risked
     # the watchdog misreading a cluster of enrich-blocked workers as a
@@ -203,7 +228,7 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     # Bracketing makes enrich-time visible and keeps the watchdog honest.
     _enter("enrich")
     try:
-        enrichment = enrich_alert(alert, config, hosts_data)
+        enrichment, _host_record = enrich_pre_dedup(alert, config, hosts_data)
     except Exception as e:
         logger.error(f"Enrichment failed: {e}")
         return result
@@ -222,8 +247,9 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     # cache (in memory); the database is written only twice per window:
     # record_window_open when a window opens (below, AFTER the first-seen /
     # baseline reads so they see the table as it was before this alert), and
-    # record_window_close when the window closes. enrich still runs before
-    # dedup because it produces the dedup_key and canonical hostname.
+    # record_window_close when the window closes. enrich_pre_dedup runs
+    # before dedup because it produces the dedup_key and canonical hostname;
+    # the rest of enrichment runs after it (Step 2b), survivors only.
     #
     # Per-rule dedup_silence_seconds override. rules.json can specify
     # dedup_silence_seconds per rule_id; when present, use that instead
@@ -278,12 +304,30 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
         logger.debug(f"Dedup drop: {dedup_key}")
         return result
 
+    # --- Step 2b: Post-dedup enrichment (survivors only, v1.2) ---
+    # Everything that can wait on the network: internal-IP PTR, external-IP
+    # enrichment, VirusTotal/OTX, KEV, EPSS. Same "enrich" stage bracket as
+    # Step 1 (lag_logger matches stages by name; two enter/exit pairs is
+    # fine). Same failure handling as before the split: log and drop the
+    # alert. No new lock and no shared state: `enrichment` is this worker's
+    # own dict; the lookups' caches keep their existing per-cache locks,
+    # which now see ~10x fewer callers (survivors only).
+    _enter("enrich")
+    try:
+        enrich_post_dedup(alert, config, hosts_data, enrichment, _host_record)
+    except Exception as e:
+        logger.error(f"Enrichment failed: {e}")
+        return result
+    finally:
+        _exit("enrich")
+
     # is_duplicate() returned False, which GUARANTEES a fresh silence
-    # window (new key, or expired window just reset). enrichment's
-    # wazuh_first/last_seen were read BEFORE that check and, for the
-    # first alert after an expiry, still carry the EXPIRED window's
-    # storm timing — which would misinform the prompt's Alert-trail
-    # line. (The prompt is the ONLY consumer of these two enrichment
+    # window (new key, or expired window just reset). Before v1.2,
+    # enrichment's wazuh_first/last_seen were read BEFORE that check and,
+    # for the first alert after an expiry, carried the EXPIRED window's
+    # storm timing. enrich_post_dedup now reads them after the check (the
+    # fresh window); this overwrite is kept so the values stay the
+    # alert's own timestamp exactly as before. (The prompt is the ONLY consumer of these two enrichment
     # fields: gelf_shipper ships the alert's own timestamp as
     # _wazuh_first_seen and never reads enrichment storm timing —
     # verified in the gelf_shipper audit.) Fresh window means first
@@ -562,8 +606,21 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
         if lag_state is not None:
             lag_state.mark_llm_started()
         _enter("llm_call")
+        # v1.2 burst mode: a burst worker's call goes to the burst targets
+        # while its share of the daily limit lasts. No lock: the worker counts
+        # its own calls in its handle (single writer) and only reads the
+        # share the controller granted it.
+        _llm_info = {}
+        _route = None
+        if llm_route is not None and llm_route.may_call():
+            llm_route.calls += 1
+            _route = "burst"
         try:
-            response_text, llm_endpoint, llm_model, llm_anonymized, anon_prompt = call_llm(prompt, config, raw_config=config)
+            response_text, llm_endpoint, llm_model, llm_anonymized, anon_prompt = call_llm(
+                prompt, config, raw_config=config, rule_level=level,
+                route=_route, info=_llm_info)
+            if _llm_info.get("rate_limited"):
+                _burst_mod.note_rate_limited()
         finally:
             _exit("llm_call")
             if lag_state is not None:
@@ -586,6 +643,7 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
         llm_result["endpoint"]   = llm_endpoint
         llm_result["model"]      = llm_model
         llm_result["anonymized"] = llm_anonymized
+        llm_result["route"]      = _llm_info.get("route")
         # A non-empty response with no parseable VERDICT would otherwise
         # ship a verdict-less record to Graylog — invisible to the
         # documented gl2_llm_verdict:FAILED search and indistinguishable
@@ -802,6 +860,17 @@ def run(config_path="config.json"):
     except Exception as e:
         logger.error(f"Database init failed: {e}")
         sys.exit(1)
+
+    # --- HTTP connection pools (v1.2 session fix, 2026-12-15) ---
+    # Every pipeline HTTP client (LLM, enrichment, Graylog, ntopng) reuses
+    # keep-alive connections from pools sized to T = max_workers + burst
+    # capacity. Set HERE, before the warmup makes the first LLM call and
+    # before any worker thread exists: T is written once and only read
+    # afterwards, so it needs no lock. Not on the per-alert path. See
+    # http_session.py for why (new connection per call cost CPU and kept
+    # memory that grew without bound in the 2026-12-15 500x run).
+    import http_session
+    http_session.configure(http_session.compute_pool_size(config))
 
     # --- LLM warmup ---
     if config.get("llm", {}).get("enabled", False):
@@ -1189,6 +1258,12 @@ def run(config_path="config.json"):
                 if item is None:
                     _pool_work_queue.task_done()
                     continue
+                _held = _held_ref[0]
+                _hold = _held[worker_id] if _held is not None else None
+                if _hold is not None:
+                    _a0 = item[0]
+                    _hold.t = ((_a0.get("_jrsoc_received_t") if isinstance(_a0, dict) else None)
+                               or item[-1])
                 try:
                     _worker_run(*item)
                 except BaseException as e:
@@ -1198,6 +1273,8 @@ def run(config_path="config.json"):
                         exc_info=True
                     )
                 finally:
+                    if _hold is not None:
+                        _hold.t = None
                     _pool_work_queue.task_done()
                 continue
 
@@ -1275,6 +1352,15 @@ def run(config_path="config.json"):
                 # top finishes any remaining queued work before exit.
                 _pool_work_queue.task_done()
                 continue
+            # v1.2 burst trigger: note the arrival time of the alert this
+            # worker now holds (pickup), cleared in the finally (done). Only
+            # while burst is running; one read of _held_ref otherwise.
+            _held = _held_ref[0]
+            _hold = _held[worker_id] if _held is not None else None
+            if _hold is not None:
+                _a0 = item[0]
+                _hold.t = ((_a0.get("_jrsoc_received_t") if isinstance(_a0, dict) else None)
+                           or item[-1])
             try:
                 # item is the args tuple from _pool_submit. The
                 # _worker_run signature is unchanged, just invoked
@@ -1292,6 +1378,8 @@ def run(config_path="config.json"):
                     f"from _worker_run: {e}", exc_info=True
                 )
             finally:
+                if _hold is not None:
+                    _hold.t = None
                 _pool_work_queue.task_done()
         logger.info(f"Pool worker {worker_id} shutting down")
 
@@ -1313,6 +1401,116 @@ def run(config_path="config.json"):
             f"Pool started with {max_workers} worker(s); "
             f"queue.Queue with get(timeout=2.0) polling"
         )
+
+    # ------------------------------------------------------------------
+    # v1.2 burst mode (qos.burst_mode). burst.BurstController decides how
+    # many burst workers to run; these helpers start/stop them and report
+    # the queue. A burst worker is a pool worker that takes from the same
+    # work queue but routes its LLM call to the burst targets. Each one
+    # brings one extra in-flight permit (the controller releases it), so
+    # burst workers are not capped by max_pending. They stop after their
+    # current alert when retired, and exit at shutdown without draining
+    # (the regular workers drain). No new lock and no new stagger point on
+    # the worker path: a burst worker runs the regular per-alert path with
+    # the regular get-timeout jitter, so it gets exactly the existing
+    # de-phasing (see the serialization note in burst.py).
+    # ------------------------------------------------------------------
+    _burst_seq = [0]
+    # Alerts the main loop has drained from the handoff queue but not yet
+    # handed to the pool (it is blocked on inflight_sem). Written only by
+    # the main loop; read by the burst controller. Without it a backlog
+    # looks like "max_pending waiting" at most.
+    _burst_unsubmitted = [0]
+    # v1.2 burst trigger counts held work (Kevin, 2026-12-14): a tuple of
+    # _HeldAlert, one per regular worker (index = worker_id), set once after
+    # the burst controller starts; None while burst isn't running, so with
+    # burst off the workers skip the holder writes. Written once by the main
+    # loop; workers and the controller only read it.
+    _held_ref = [None]
+
+    def _burst_worker_main(bw_id, handle):
+        stop_ev = handle.stop
+        logger.info(f"Burst worker {bw_id} started")
+        while not stop_ev.is_set() and not _pool_shutdown_event.is_set():
+            try:
+                # Same jittered timed get as the regular workers.
+                item = _pool_work_queue.get(timeout=2.0 + random.random() * 0.010)
+            except queue.Empty:
+                continue
+            if item is None:
+                # Shutdown sentinel meant for a regular worker: put it back.
+                _pool_work_queue.task_done()
+                try:
+                    _pool_work_queue.put_nowait(None)
+                except Exception:
+                    pass
+                break
+            try:
+                _worker_run(*item, llm_route=handle)
+            except BaseException as e:
+                logger.error(
+                    f"Burst worker {bw_id} unhandled exception "
+                    f"from _worker_run: {e}", exc_info=True
+                )
+            finally:
+                _pool_work_queue.task_done()
+        handle.done = True
+        logger.info(f"Burst worker {bw_id} stopped")
+
+    def _burst_add_worker():
+        _burst_seq[0] += 1          # controller thread only
+        handle = _burst_mod.BurstWorkerHandle()
+        threading.Thread(
+            target=_burst_worker_main, args=(_burst_seq[0], handle),
+            name=f"jrsoc-burst-{_burst_seq[0]}", daemon=True,
+        ).start()
+        return handle
+
+    def _burst_retire_worker(handle):
+        handle.stop.set()
+
+    def _burst_queue_stats():
+        """(oldest_wait_s, waiting).
+
+        oldest_wait_s: age of the oldest alert anywhere — the head of the
+        pool queue (or of the handoff queue when the pool queue is empty),
+        or any alert a regular worker holds (v1.2, Kevin 2026-12-14: with
+        more workers than the primary's slots, workers hold alerts at the
+        slot and the queue head alone fired burst late or not at all).
+        waiting: alerts with no worker yet (pool + handoff + unsubmitted),
+        unchanged — burst adds workers for the waiting work, not the
+        in-flight work.
+
+        Lock-free on purpose: the workers serialize on these queues'
+        mutexes, so the controller must not join that line. It reads the
+        underlying deques directly (len() and [0] are atomic), and a head
+        popped between the two reads just means a stale sample for one
+        ~1 s tick."""
+        now = time.time()
+        oldest = None
+        pq = _pool_work_queue.queue
+        n_pool = len(pq)
+        try:
+            head = pq[0]
+            if head is not None:
+                oldest = head[0].get("_jrsoc_received_t") or head[-1]
+        except IndexError:
+            pass
+        hq = handoff_q.queue
+        n_handoff = len(hq)
+        if oldest is None and n_handoff:
+            try:
+                oldest = hq[0][0].get("_jrsoc_received_t")
+            except IndexError:
+                pass
+        held = _held_ref[0]
+        if held is not None:
+            for h in held:
+                t = h.t  # read once: the worker may clear it right after
+                if t is not None and (oldest is None or t < oldest):
+                    oldest = t
+        wait = (now - oldest) if oldest else 0.0
+        return max(0.0, wait), n_pool + _burst_unsubmitted[0] + n_handoff
 
     def _pool_shutdown(wait_s):
         """Signal shutdown and try to join workers cleanly. A worker
@@ -1561,6 +1759,7 @@ def run(config_path="config.json"):
     # see cycle N's batch_alert_durations after the per-cycle
     # rebinding at the top of each cycle.
     _pool_started = False
+    _burst_ctl = None  # v1.2 burst controller, started with the pool
 
     # In-flight tracking is a single integer plus a small list of
     # submit times (workers self-reap; nothing is tracked per job).
@@ -1866,7 +2065,8 @@ def run(config_path="config.json"):
             # than an unbounded quiet one. submit_t is passed in for
             # duration metrics.
             def _worker_run(alert, _cfg, _hosts, _conn,
-                            _ntop, _rules, _dblock, _lag, submit_t):
+                            _ntop, _rules, _dblock, _lag, submit_t,
+                            llm_route=None):
                 nonlocal total_seen, total_deduped, total_shipped
                 nonlocal total_triaged, total_emailed, total_completed
                 nonlocal total_failed, triaged_since_stats
@@ -1900,6 +2100,7 @@ def run(config_path="config.json"):
                             alert, _cfg, _hosts, _conn,
                             ntopng_session=_ntop, rules=_rules,
                             db_lock=_dblock, lag_state=_lag,
+                            llm_route=llm_route,
                         )
                     except Exception as e:
                         logger.error(
@@ -1985,6 +2186,21 @@ def run(config_path="config.json"):
             if not _pool_started:
                 _pool_start()
                 _pool_started = True
+                # v1.2 burst mode: start the controller once the pool and
+                # _worker_run exist (burst workers call _worker_run).
+                import os as _os
+                _burst_ctl = _burst_mod.BurstController(
+                    config,
+                    _os.path.join(_os.path.dirname(_os.path.abspath(config_path)),
+                                  ".burst_state.json"),
+                    queue_stats=_burst_queue_stats,
+                    add_worker=_burst_add_worker,
+                    retire_worker=_burst_retire_worker,
+                    release_permit=inflight_sem.release,
+                    try_take_permit=lambda: inflight_sem.acquire(blocking=False),
+                )
+                if _burst_ctl.start():
+                    _held_ref[0] = tuple(_HeldAlert() for _ in range(max_workers))
 
             # There is deliberately no separate drain/reaper thread.
             # Each worker runs _worker_run (below), which does the FULL
@@ -2016,6 +2232,7 @@ def run(config_path="config.json"):
             # submitted offset IS the high-water.
             _hw_offset = None
             _hw_head = None
+            _burst_unsubmitted[0] = len(drained)
             for alert, _alert_off, _alert_head in drained:
                 if not _running:
                     break
@@ -2077,6 +2294,7 @@ def run(config_path="config.json"):
                         _submit_t,
                     )
                     _submitted = True
+                    _burst_unsubmitted[0] -= 1
                     batch_submit_count += 1
                     # Per-submit increment (paired with batch_submit_count)
                     # so total_ingested only counts alerts actually handed
@@ -2117,6 +2335,7 @@ def run(config_path="config.json"):
                     inflight_sem.release()
                     break
 
+            _burst_unsubmitted[0] = 0  # loop done (or broke at shutdown)
             # Submission complete. Persist the submit-time position
             # high-water (atomic temp+fsync+rename inside save_position).
             # Failure is logged, not fatal: a stale position re-reads
@@ -2423,6 +2642,8 @@ def run(config_path="config.json"):
     # alert, then keeps pulling and processing queued alerts until
     # the queue is empty, then exits. This loop waits for
     # inflight_count to fall to 0 within the budget.
+    if _burst_ctl is not None:
+        _burst_ctl.stop()  # burst workers exit; regular workers drain below
     _pool_shutdown(wait_s=0)  # signal shutdown but don't join yet — let workers drain naturally
     while (time.time() - shutdown_start_t) < SHUTDOWN_TIMEOUT_S:
         with pending_lock:

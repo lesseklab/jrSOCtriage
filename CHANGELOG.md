@@ -4,6 +4,192 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.2.0] — 2026-12-19
+
+**This is the first part of 1.2, not all of it.** 1.2 isn't finished. The
+changes in this release made such a difference under load that we didn't want
+to hold them back until it is. The rest of 1.2 — alert correlation, the
+credential store, password change without re-enrolling two-factor
+authentication, and the email test in the web interface — will follow as 1.2.x
+releases.
+
+**Why now.** Since 1.1 was released, the cloud "mini" and fast-tier LLMs have
+become slower and less consistent: in our measurements, response times roughly
+doubled and the slow tail grew. Keeping up with the same alert volume took far
+more workers, and on the standard Python build more worker threads mean more
+contention for the interpreter's global lock (the GIL). 1.1 wasn't built for
+those worker counts. This release removes the bottlenecks that made large
+worker pools stall, adds burst mode so the extra workers exist only when they
+are needed, and lets you turn thinking off on the models where that makes them
+fast again. In our 1000x load test (a 4 vCPU test VM, standard Python build) it
+handled about 34 million alerts a day with 12,000 LLM triage calls an hour at
+~8 s each, with no lag and no lost alerts.
+
+### Fixed
+
+- **Large worker pools could stall under heavy alert volume.** Three
+  bottlenecks compounded when many workers ran at once; all three are fixed:
+  - **A new connection for every outbound HTTP call.** LLM endpoints,
+    enrichment lookups, Graylog and ntopng each opened a fresh connection — DNS
+    lookup and TLS handshake included — for every request. Every HTTP client
+    now reuses keep-alive connections from shared per-service pools. Pools are
+    sized to the most workers that can run at once (Max Workers plus burst
+    capacity), so workers never queue for a connection. The pool size is
+    logged at start-up (`HTTP pools : N connection(s) per target host`).
+  - **The Graylog connection pool was smaller than the worker pool**, so
+    workers queued for a connection whenever more of them needed Graylog
+    context at once than the pool held. It now uses the same shared pools,
+    sized as above.
+  - **Network enrichment ran before deduplication.** Reputation and
+    threat-intel lookups (VirusTotal, OTX, AbuseIPDB, GreyNoise, KEV, EPSS,
+    GeoIP, WHOIS) ran on every alert, including the ~90% that are then dropped
+    as duplicates. A slow or rate-limited lookup therefore held a worker for
+    alerts that were about to be discarded, and under a duplicate-heavy storm
+    it could tie up most of the pool. Enrichment is now split: only what
+    deduplication needs (canonical hostname, dedup key, rule id) runs before
+    it; every network lookup runs after it, for surviving alerts only. Verdicts
+    are unaffected — the same enrichment reaches the LLM prompt.
+- **Registry change alerts were treated like file changes in VirusTotal / OTX
+  results.** For a Wazuh registry-value change, the hash is of the value's
+  data, not of a file, so "not in the VirusTotal corpus" is expected — but the
+  prompt presented it like an unknown file, which pushed models toward NOTE on
+  routine registry churn. Registry FIM alerts now label the hashes as registry
+  value data and say that a miss is expected (a hit is still strong evidence).
+  The lookups still run — malware that stores a payload in a registry value
+  can still match. Every other alert's prompt is unchanged.
+- **Anonymized host names could be left in the answer.** When a cloud model
+  started a sentence with an alias ("Host-p is …"), the capitalized alias
+  didn't match and the real name was not restored, so the verdict no longer
+  said which host it meant. Aliases are now restored whatever their
+  capitalization, and only as whole words. Nothing was ever sent to the cloud
+  unanonymized; this only affected what you saw.
+- **Claude 5.x models failed every call.** `temperature` is no longer sent to
+  Claude 5.x models (they reject it), and replies are read from all text
+  blocks, skipping thinking blocks (Claude 5.x thinks by default, and 1.1 read
+  only the first block).
+- **Saving the LLM settings in the web interface deleted endpoint keys the form
+  doesn't show** (for example `effort`, or a custom OpenAI base URL). They are
+  now kept.
+
+### Added
+
+- **Burst mode.** When the pipeline falls behind, burst mode adds extra workers
+  for as long as LLM work is queued, and retires them shortly after the queue
+  clears. Off by default (`qos.burst_mode`).
+  - Starts when the oldest waiting alert has waited
+    `qos.burst_max_queue_wait_s` (default: the average timeout of the
+    endpoints taking normal traffic) with two or more alerts waiting.
+  - Burst workers' LLM calls go to the burst targets: the fallback endpoints,
+    or the cloud endpoints themselves when there is no fallback. Capacity comes
+    from those endpoints' `max_concurrent`.
+  - Curve off (default): straight to full capacity. Curve on:
+    `qos.burst_tiers` steps.
+  - Scale-down after 10 s of lower demand; a retired worker finishes the alert
+    it is on.
+  - HTTP 429 from a burst target removes a burst worker and pauses additions
+    for 60 s (`RATE_LIMITED`).
+  - Optional daily cap on burst calls (`qos.burst_daily_limit`; unlimited by
+    default), persisted across restarts in `.burst_state.json` next to
+    `config.json`, reset at local midnight.
+  - New log lines `[BURST] …`; new Graylog field **`gl2_llm_route`**
+    (`primary` | `failover` | `burst`), also shown as `route=` on each
+    "responded in" log line.
+- **Longer LLM timeout for high-severity alerts** (rule level 10 and above):
+  `qos.high_severity_extra_timeout` (off by default) adds
+  `qos.high_severity_extra_timeout_s` seconds (default 15) to every endpoint's
+  timeout.
+- **Round Robin with Fallback** LLM strategy (`round_robin_fallback`) and the
+  per-endpoint **Round-robin fallback** flag (`rr_fallback`): rotate across
+  some endpoints and keep others as a last resort.
+- **QoS / Max Workers card** in the web interface for the settings above.
+- **Thinking / reasoning on or off per endpoint** ("Extended thinking /
+  reasoning" on each endpoint card; `thinking` in config.json):
+  - Off is faster and cheaper (thinking is billed as output). What it does to
+    verdicts depends on the model; our test results are in
+    `running_instructions.txt` → THINKING / REASONING.
+  - **Claude Haiku 5.5 and GPT-6 Luna default to Off.**
+  - Claude and OpenAI models are checked against this release's
+    supported-model list as you type; the Model field suggests the supported
+    models and marks those tested with jrSOCtriage. Any name can still be
+    typed.
+  - **New model** checkbox for cloud models that aren't on the list: thinking
+    is sent as you set it, and you're responsible for the model name and its
+    thinking settings.
+  - llama.cpp: Off sends `chat_template_kwargs {"enable_thinking": false}` —
+    works on models whose chat template reads it (Qwen4's does). Ollama: Off
+    sends `"think": false` (model dependent). Local endpoints are never checked
+    against the list.
+  - Gemini: no thinking control — no current Gemini model can turn thinking
+    fully off.
+  - `"effort"` (`low` … `max`): an expert setting in config.json only, for
+    Claude 5.x models that support it.
+  - The "responded in" log line now shows output and thinking/reasoning token
+    counts (Anthropic, OpenAI) or reasoning characters (llama.cpp, Ollama); 0
+    means Off took effect.
+- **Test endpoint button** on each endpoint card: sends one made-up alert with
+  the card's current settings, saved or not, and reports what failed
+  (connection, API key, model name, rejected setting, credit or rate limit,
+  timeout, response format), with the response time, token counts, and the
+  request and response (API key removed).
+- **Running the pipeline on free-threaded Python (3.14t)** — new guide,
+  `freethreaded_python.md`. Same jrSOCtriage code; only the interpreter in the
+  pipeline's unit file changes. Needed when you need more than 260 workers (Max
+  Workers plus burst capacity; the limit measured on a consumer Zen 5 CPU), or when the pipeline reaches 100% of one CPU
+  core on the standard build.
+
+### Changed
+
+- **Max Concurrent defaults by endpoint type:** 1 for local endpoints, 10 for
+  cloud endpoints (before 1.2 every type defaulted to 10, which let more calls
+  queue inside a single-slot local server than it could serve).
+- **Model recommendations (December 2026 testing):** local — Qwen4-35B-A3B on a
+  24 GB card, thinking off for speed or on for the best investigation; the
+  16 GB UD-IQ2_XS quant needs thinking on. Cloud — GPT-6 Luna with reasoning
+  off; Claude Haiku 5.5 with thinking off for very high volume. Gemini 3.5
+  Flash-Lite and Gemini 3.8 Flash are not recommended. GPT-4o mini (the 1.1
+  recommendation) and GPT-4.1 mini are no longer recommended: both have had
+  days when calls take about twice as long, all day, for days on end.
+- **Documentation:**
+  - Worker sizing now uses the measured p95 response time plus a 30% margin
+    instead of a fixed 1.40 multiplier on the mean, with a command to measure
+    your own; on cloud, size resident workers for your average load and let
+    burst mode carry the peaks. On the standard Python build, keep Max Workers
+    plus burst capacity at or below 260 (measured on a consumer Zen 5 CPU;
+    slower cores reach the limit sooner).
+  - Deduplication is now described correctly: the first alert is triaged at
+    once, repeats inside the window are counted into the frequency baseline
+    (not attached to the triaged alert), and the window is timed from the
+    first alert. The comparison with Wazuh frequency thresholds and timeout
+    suppression was rewritten to match.
+  - How workers, Max Concurrent and the strategy fit together; alerts can be
+    processed out of order (use the Wazuh time for timelines); Suricata
+    signatures share one Wazuh rule (with a workaround); new FAQ entries on
+    memory use, out-of-order alerts, locked admin sessions and tracing a
+    privileged logon with no source.
+
+### Upgrading
+
+- No configuration change is required. Burst mode and the high-severity
+  timeout are off until you turn them on; new settings take their defaults.
+- **Claude Haiku 5.x users:** thinking is now off by default. With thinking on
+  (1.1's behaviour), Claude Haiku 5.5 marked about a third of its calls NOTE
+  and 8% NOTIFY in our testing, so we don't recommend turning it back on. If
+  you need the 1.1 behaviour anyway, set the endpoint's thinking to On
+  (`"thinking": "adaptive"`).
+- **GPT-6 Luna users:** reasoning is now off by default. To keep the 1.1
+  behaviour, set the endpoint's thinking to On.
+- **Local endpoints with no `max_concurrent` set** now default to 1 instead of
+  10. Set it explicitly if your local server runs more than one slot.
+- **If you raised Max Workers to keep up with slower cloud models:** re-check
+  against the sizing guidance. On the standard Python build, idle workers add
+  CPU on every alert; burst mode lets you keep the resident pool small and add
+  workers only during surges.
+- New files in this release: `http_session.py`, `burst.py`,
+  `model_support.py`, `llm_test.py`, `freethreaded_python.md`. Update the
+  whole tree (`git pull`), not individual files.
+
+---
+
 ## [1.1.9.1] — 2026-12-10
 
 ### Changed

@@ -110,17 +110,21 @@ interface_requirements.txt
 main.py
 interface.py
 anonymize.py
+burst.py
 database.py
 dedup.py
 email_sender.py
 enrich.py
 gelf_shipper.py
 graylog_fetch.py
+http_session.py
 ingest.py
 lag_logger.py
 llm_caller.py
+llm_test.py
 maintenance.py
 merge_hosts.py
+model_support.py
 ntopng_fetch.py
 prompt_builder.py
 rules.py
@@ -382,7 +386,7 @@ else
     echo "    import graph resolves (including deferred imports)"
 fi
 
-PIPELINE_MODULES="anonymize database dedup email_sender enrich gelf_shipper graylog_fetch ingest lag_logger llm_caller main maintenance merge_hosts ntopng_fetch prompt_builder rules wazuh_import zeek_fetch"
+PIPELINE_MODULES="anonymize burst database dedup email_sender enrich gelf_shipper graylog_fetch http_session ingest lag_logger llm_caller main maintenance merge_hosts model_support ntopng_fetch prompt_builder rules wazuh_import zeek_fetch"
 
 IMPORT_FAIL=0
 for m in $PIPELINE_MODULES; do

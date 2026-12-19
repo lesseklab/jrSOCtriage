@@ -74,6 +74,11 @@ No. The first alert in a dedup window is processed and shipped immediately. The
 window governs how long repeats are collapsed together, not how long an alert
 waits — the pipeline is never "a window" behind real time.
 
+The repeats inside the window are not triaged or shipped; they are counted into
+jrSOCtriage's frequency baseline, which later triages of the same rule and host
+see. The window is timed from the first alert and repeats don't extend it, so a
+source that keeps firing is triaged again once per window (per host and rule).
+
 ---
 
 ### Why am I seeing ntopng errors — sometimes a red error saying ntopng didn't respond?
@@ -139,6 +144,132 @@ is running further behind than the drain budget can clear in time — a sign the
 LLM stage is the bottleneck. Consider adding more LLM endpoints so the queue
 drains faster (see the endpoint and provisioning guidance in the running
 instructions).
+
+---
+
+### Why is jrSOCtriage using more memory than usual?
+
+Because it fell behind during a surge and held the backlog in memory rather
+than drop alerts. That is deliberate.
+
+**The backlog is unbounded, for fidelity.** jrSOCtriage reads alerts as fast
+as they arrive, whether or not the workers can keep up. Anything the workers
+can't take yet waits in memory, in order, until a worker is free. No alert is
+skipped or thrown away to save memory, and the pipeline catches up as fast as
+its workers allow once the surge passes.
+
+**What that costs.** Each waiting alert takes memory — about 12–15 KB per
+alert on our test system. A backlog of 40,000 alerts is roughly 0.5 GB; a
+backlog of 200,000 is roughly 3 GB. Memory grows with the backlog for as long
+as alerts arrive faster than the workers clear them.
+
+**Why it doesn't go back down.** When the backlog clears, the memory is freed
+inside jrSOCtriage, but the memory allocator keeps it rather than returning it
+to the operating system. So the process stays at the size of its largest
+backlog. That memory is reused: the next surge fills the space already held,
+and the process only grows again if a backlog gets bigger than the largest one
+before it. Restarting the service returns the memory. A restart is safe — the
+read position is saved only once an alert is handed to a worker, so anything
+still waiting is read again from the alerts file.
+
+**Lookups are cached, so memory also moves without a backlog.** jrSOCtriage
+caches aggressively. The results of anything it has to look up — IP
+reputation, DNS, network and log context — are kept for reuse, so repeats for
+the same host or address don't repeat the lookup. It also remembers recently
+seen alerts so it can drop duplicates. How much these caches hold depends on
+how many different hosts, addresses and alerts are active, so memory can rise
+and fall with your traffic even when nothing is behind. The caches are pruned
+on a schedule, and the allocator keeps their high-water mark the same way it
+does for a backlog.
+
+**If memory is higher than normal, two things happened:**
+
+1. **There was a surge** — a burst of alerts far above your normal rate (a
+   patch rollout or policy change touching many hosts, a scan, a noisy
+   misconfiguration).
+2. **Your LLM capacity wasn't enough to handle it** — the workers spend most
+   of their time waiting on the LLM, so the surge outran how many triage calls
+   they could make per minute.
+
+**How to confirm it.** In Graylog, look at `jrsoc_process_time_s` for the
+period. It is the time from when jrSOCtriage read an alert to when it shipped
+it, so it rises while a backlog builds and falls back as it clears. A climb of
+minutes, followed by a fall, is a backlog. If memory went up while
+`jrsoc_process_time_s` stayed low, nothing was behind — that was the caches
+filling.
+
+**What to do about it.** Size for your surges, not your average — both
+capacity and memory:
+- **Enough LLM capacity** that surges don't build a backlog: more workers,
+  burst mode (1.2), or — on a cloud endpoint that is the cap — a higher
+  `max_concurrent`. See HOW TO SIZE WORKERS FOR YOUR DEPLOYMENT in
+  `running_instructions.txt`. A faster LLM endpoint raises capacity too: the
+  same workers make more calls per minute.
+- **Enough memory for the backlog a surge can still build.** Leave headroom on
+  the host above jrSOCtriage's normal size for the largest surge you expect:
+  alerts behind × about 15 KB. A surge that puts 100,000 alerts behind needs
+  roughly 1.5 GB more than normal; 200,000 needs roughly 3 GB. If the host runs
+  out of memory first, the operating system can stop the service — the backlog
+  is re-read on restart, but triage stops until then.
+
+Higher memory after a surge, or a step up as the caches fill, is not a leak and
+needs no action on its own. Memory that keeps climbing hour after hour while
+`jrsoc_process_time_s` stays low is a different problem — report it.
+
+---
+
+### Why are alerts in Graylog (or my email) out of order?
+
+Because jrSOCtriage can triage several alerts at once, and a later alert can
+finish first — with more than one worker, on failover, or (since 1.2) when burst
+mode sends an alert to a fast cloud model while an earlier one is still waiting
+on a slower local model. For timelines, sort by the Graylog message `timestamp`,
+which jrSOCtriage sets from the Wazuh alert time — not by when the verdict
+arrived, `last_shipped_at`, `jrsoc_process_time_s`, or the order of emails.
+`wazuh_first_seen` always holds the raw Wazuh time.
+
+---
+
+### I left an admin workstation locked and kept getting privileged-logon NOTEs on my domain controllers. Why?
+
+A locked session is still a live session. Whatever runs in it keeps connecting
+to the domain controllers, and for an administrator every one of those
+connections is a privileged network logon, so each one produces a Windows 4672
+("special privileges assigned") on the DC — even though nobody is at the
+keyboard. A 4672 never says where the logon came from, so a site note that
+covers the admin account only from certain workstations can't apply, and the
+NOTE is the right answer on what the model can see.
+
+The same happens with a domain-controller console session left signed in: it
+keeps producing privileged logons with no source address, at odd hours.
+
+What to do: sign out of admin sessions instead of locking them, on workstations
+and on DC consoles. Better still, use a separate non-admin account for
+day-to-day work on workstations — its network logons get no special privileges,
+so there is no 4672.
+
+---
+
+### How do I find where a privileged logon with "no source" came from?
+
+On Windows, a 4672 never carries a source, and a Kerberos network logon (4624,
+type 3) on a domain controller can show no source address and no workstation.
+Trace it in two steps, on the computer that logged the event:
+
+1. **Find the 4624 with the same logon ID.** It gives the logon type, the
+   account, the source address (if any), the logon process, and the Logon GUID.
+   In PowerShell the 4624 fields are `Properties[7]` (logon ID), `[8]` (logon
+   type), `[5]` (account), `[18]` (source address), `[9]` (logon process), `[10]`
+   (authentication package), `[11]` (workstation), `[12]` (Logon GUID).
+2. **For a Kerberos logon, find the service ticket (4769) with the same Logon
+   GUID** on the domain controller that issued it (4769 `Properties[9]`). It
+   shows the account (`[0]`), the service (`[2]`) and the client address (`[6]`).
+   **Search back up to 10 hours:** Kerberos tickets are cached, so there may be
+   no ticket event anywhere near the logon time — that is not a sign that
+   auditing is off.
+
+A client address of `::1`, `127.0.0.1` or `-` on a domain controller means the
+DC itself — typically a console session that is still signed in.
 
 ---
 

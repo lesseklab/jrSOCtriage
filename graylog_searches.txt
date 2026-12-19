@@ -69,6 +69,38 @@ Alerts with LLM prompt stored (for prompt review/testing):
 Alerts with ntopng flow data:
   _exists_:gl2_ntopng_flows
 
+============================================================
+LLM ROUTING AND MODEL COMPARISON (1.2)
+============================================================
+
+gl2_llm_route says how each verdict was obtained: primary (the first
+endpoint the call tried), failover (a later endpoint, after the first
+failed) or burst (a burst-mode worker's call — see QUALITY OF SERVICE
+in running_instructions.txt).
+
+Verdicts burst mode carried:
+  gl2_llm_route:burst
+
+Verdicts that needed failover (a sign the first endpoint is failing or
+timing out):
+  gl2_llm_route:failover
+
+NOTEs from one endpoint (use the endpoint's name from config.json;
+escape hyphens and dots with a backslash):
+  gl2_llm_endpoint:gpt\-6\-luna AND gl2_llm_verdict:NOTE
+
+Comparing models: when you test a new model, most of its verdicts will
+be SUPPRESS and most of those will be easy. A run of correct SUPPRESS
+verdicts says little. Read its NOTE and NOTIFY verdicts, and the
+SUPPRESS verdicts on alert types that need a human look in your
+environment (account changes, privileged logons, registry changes on
+sensitive keys). Score the MISSING INFO commands too: useful, useless,
+or misleading.
+
+Timelines: alerts can be shipped out of order (several workers,
+failover, burst mode). Sort by timestamp — jrSOCtriage sets it from the
+Wazuh alert time — not by last_shipped_at.
+
 Alerts with Graylog context logs:
   _exists_:context_logs
 
