@@ -31,6 +31,22 @@ def load_config(config_path="config.json"):
             f"(line {e.lineno}, column {e.colno}): {e.msg}"
         ) from e
     logger.info(f"Config loaded from {config_path}")
+    # v1.2 keystore (Kevin, 2026-12-20): resolve {"credstore": "<name>"}
+    # references once, here, at load time. Each is replaced in memory by its
+    # decrypted value (features that are switched on only), so everything
+    # after this point reads config exactly as it did before the store
+    # existed - no read site changes, nothing on the per-alert path. A key
+    # that won't decrypt never stops startup: an LLM endpoint is disabled in
+    # memory until restart, any other feature runs without it. The result is
+    # kept under config["_credstore"] for main.py's status report.
+    import credstore
+    result = credstore.resolve_config(config)
+    config["_credstore"] = result
+    if result["resolved"]:
+        logger.info(f"Credential store: {result['resolved']} credential(s) decrypted")
+    for prob in result["problems"]:
+        logger.error(f"Credential store: {prob['field']} ({prob['name']}) could not be decrypted: "
+                     f"{prob['error']} - {prob['action']}")
     return config
 
 

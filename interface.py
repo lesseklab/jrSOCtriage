@@ -35,11 +35,15 @@ Important:
 """
 
 import argparse
+import copy
+import getpass
+import hashlib
 import json
 import logging
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -51,6 +55,8 @@ import bcrypt
 import pyotp
 import qrcode
 from flask import Flask, Response, jsonify, redirect, render_template_string, request, session, url_for
+
+import credstore  # v1.2 keystore (stage 2b)
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)  # Session signing key — regenerated each run
@@ -1340,6 +1346,19 @@ HTML = """<!DOCTYPE html>
     </div>
 
     <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
+      <div class="src-title">Credential Store <span style="color:var(--textdim);font-size:10px;text-transform:none;letter-spacing:0">(encrypted keys and passwords)</span></div>
+      <div class="hint" style="margin-bottom:8px;color:var(--textdim)">
+        Keys and passwords live either in config.json (plaintext) or encrypted in the credential store (<code>/var/lib/jrsoctriage/credstore</code>, systemd host key). Use the buttons next to each field to move one, or these to move all of them. New values are saved in plaintext; move them to the store once they work. jrSOCtriage reads the store at startup, so a change is in use after the next restart. Requires your authenticator code.
+      </div>
+      <div class="btn-row" style="margin-top:0">
+        <button class="btn btn-dim" id="cs_all_store_src" onclick="credstoreConvert(null, 'to_store', 'src')">Move all to credential store</button>
+        <button class="btn btn-dim" id="cs_all_plain_src" onclick="credstoreConvert(null, 'to_plaintext', 'src')">Move all back to config.json</button>
+        <button class="btn btn-dim" id="cs_check_src" onclick="credstorePlaintextCheck('src')">Check for plaintext credentials</button>
+      </div>
+      <pre id="cs_all_out_src" style="display:none;white-space:pre-wrap;font-family:var(--mono);font-size:12px;margin-top:8px"></pre>
+    </div>
+
+    <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">
       <div class="src-title">Graylog <span style="color:var(--textdim);font-size:10px;text-transform:none;letter-spacing:0">(context logs)</span></div>
       <div class="toggle-row">
         <label class="toggle"><input type="checkbox" id="src_graylog_enabled"><span class="toggle-slider"></span></label>
@@ -1374,6 +1393,7 @@ HTML = """<!DOCTYPE html>
         <div class="field">
           <label>Password</label>
           <input type="password" id="src_graylog_pass">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('sources.graylog.auth.password')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('sources.graylog.auth.password')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="sources.graylog.auth.password" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('sources.graylog.auth.password', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
         </div>
       </div>
     </div>
@@ -1424,6 +1444,7 @@ HTML = """<!DOCTYPE html>
         <div class="field">
           <label>Password</label>
           <input type="password" id="src_ntopng_pass">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('sources.ntopng.auth.password')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('sources.ntopng.auth.password')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="sources.ntopng.auth.password" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('sources.ntopng.auth.password', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
         </div>
       </div>
       <div class="toggle-row" style="margin-top:6px">
@@ -1498,6 +1519,7 @@ HTML = """<!DOCTYPE html>
         <div class="field">
           <label>API Key</label>
           <input type="password" id="abuse_api_key" placeholder="abuseipdb.com API key">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('enrichment.abuseipdb.api_key')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('enrichment.abuseipdb.api_key')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="enrichment.abuseipdb.api_key" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('enrichment.abuseipdb.api_key', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
         </div>
         <div class="field">
           <label>Score Threshold (annotation)</label>
@@ -1534,6 +1556,7 @@ HTML = """<!DOCTYPE html>
         <div class="field">
           <label>API Key (optional)</label>
           <input type="password" id="greynoise_api_key" placeholder="commercial or trial key">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('enrichment.greynoise.api_key')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('enrichment.greynoise.api_key')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="enrichment.greynoise.api_key" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('enrichment.greynoise.api_key', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
         </div>
       </div>
       <div class="hint">Classifies external source IPs: known internet-wide mass scanners and background noise (opportunistic activity) vs IPs not seen scanning the internet (activity plausibly targeted at this network). Works without a key at very low volume (~10 lookups/day); a commercial or trial key is needed for real deployments. Results add a GREYNOISE block (with interpretation guidance) to the LLM prompt and a gl2_greynoise_class field to Graylog. Rate-limit warnings: log an operator warning when a lookup is rate-limited — leave on when running with a key (a 429 during normal operation can signal elevated external-IP volume); turn off when running keyless, where rate-limiting is routine. Rate-limited lookups are annotated in the record either way.</div>
@@ -1566,6 +1589,7 @@ HTML = """<!DOCTYPE html>
         <div class="field">
           <label>API Key (required)</label>
           <input type="password" id="vt_api_key" placeholder="VirusTotal API key">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('enrichment.virustotal.api_key')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('enrichment.virustotal.api_key')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="enrichment.virustotal.api_key" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('enrichment.virustotal.api_key', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
         </div>
         <div class="field">
           <label>Per-alert lookup cap</label>
@@ -1593,6 +1617,7 @@ HTML = """<!DOCTYPE html>
         <div class="field">
           <label>API Key (optional)</label>
           <input type="password" id="otx_api_key" placeholder="raises rate ceiling">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('enrichment.otx.api_key')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('enrichment.otx.api_key')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="enrichment.otx.api_key" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('enrichment.otx.api_key', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
         </div>
       </div>
       <div class="hint">Checks file hashes and external source IPs against AlienVault OTX community pulses — analyst-contributed IOC collections for campaigns, malware families, and attacker infrastructure. Adds the fourth intelligence axis: engine detections say WHAT a file is; pulses say WHO has reported it and in connection with what. Renders pulse count, latest-reference date, and top pulse names — note that pulse names are unvetted community labels (training-lab and auto-generated pulses are common), so treat them as leads, not attribution. Free with an OTX account; works keyless at a lower rate ceiling. OTX does not confirm key validity on lookups — a mistyped key silently behaves as keyless; verify your key at otx.alienvault.com if in doubt. Hash results cached 24h, IPs 30min. Results add an OTX COMMUNITY INTELLIGENCE block (with interpretation guidance) to the LLM prompt and a numeric gl2_otx_pulses field to Graylog (range-searchable, e.g. gl2_otx_pulses:&gt;0).</div>
@@ -1619,6 +1644,7 @@ HTML = """<!DOCTYPE html>
       <div class="field">
         <label>Password</label>
         <input type="password" id="email_password">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('email.password')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('email.password')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="email.password" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('email.password', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
       </div>
     </div>
     <div class="grid2">
@@ -1987,6 +2013,18 @@ HTML = """<!DOCTYPE html>
         When enabled (default), every alert that passes filtering goes to a configured LLM endpoint for verdict generation, and triaged results are emailed if confidence thresholds are met. When disabled, the pipeline runs in <strong>enrichment-only mode</strong>: alerts are still enriched (host inventory, IP reputation, geo, MITRE, baseline) and shipped to Graylog with all enrichment fields, but no LLM call is made and no email is sent. Useful for evaluation phases, deployments where a separate SIEM or SOAR consumes the enriched alerts, or privacy-sensitive environments where even local LLM inference is too much. Graylog stream rules that filter on <code>_gl2_triage_complete:true</code> will not match in this mode.
       </div>
     </div>
+    <div style="margin-bottom:16px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:4px">
+      <div class="src-title">Credential Store <span style="color:var(--textdim);font-size:10px;text-transform:none;letter-spacing:0">(encrypted keys and passwords)</span></div>
+      <div class="hint" style="margin-bottom:8px;color:var(--textdim)">
+        Keys and passwords live either in config.json (plaintext) or encrypted in the credential store (<code>/var/lib/jrsoctriage/credstore</code>, systemd host key). Use the buttons next to each field to move one, or these to move all of them. New values are saved in plaintext; move them to the store once they work. jrSOCtriage reads the store at startup, so a change is in use after the next restart. Requires your authenticator code.
+      </div>
+      <div class="btn-row" style="margin-top:0">
+        <button class="btn btn-dim" id="cs_all_store_llm" onclick="credstoreConvert(null, 'to_store', 'llm')">Move all to credential store</button>
+        <button class="btn btn-dim" id="cs_all_plain_llm" onclick="credstoreConvert(null, 'to_plaintext', 'llm')">Move all back to config.json</button>
+        <button class="btn btn-dim" id="cs_check_llm" onclick="credstorePlaintextCheck('llm')">Check for plaintext credentials</button>
+      </div>
+      <pre id="cs_all_out_llm" style="display:none;white-space:pre-wrap;font-family:var(--mono);font-size:12px;margin-top:8px"></pre>
+    </div>
     <div id="endpoints-container" oninput="updateQosState()" onchange="updateQosState()"></div>
     <div class="btn-row" style="margin-top:4px;margin-bottom:16px">
       <button class="btn btn-dim" onclick="addEndpoint('ollama')">+ Ollama</button>
@@ -2080,6 +2118,7 @@ HTML = """<!DOCTYPE html>
       <div class="field">
         <label>Password</label>
         <input type="password" id="wazuh_api_pass">
+          <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialEntry('wazuh_api.password')">Enter&hellip;</button> <button class="btn btn-dim" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="openCredentialReveal('wazuh_api.password')">Reveal&hellip;</button> <button class="btn btn-dim cs-conv" data-field="wazuh_api.password" style="font-size:10px;padding:3px 10px;margin-top:4px" onclick="credstoreConvert('wazuh_api.password', null, null, this)">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;margin-left:8px"></span>
       </div>
     </div>
     <div class="toggle-row">
@@ -3186,7 +3225,7 @@ function renderEndpoints(endpoints) {
         </div>
         <div class="field">
           <label id="ep_url_label_${i}">${(type==='gemini'||type==='openai'||type==='anthropic') ? 'API Key' : 'URL'}</label>
-          <input type="${(type==='gemini'||type==='openai'||type==='anthropic')?'password':'text'}" id="ep_url_${i}" value="${escapeHtml((type==='gemini'||type==='openai'||type==='anthropic') ? (ep.api_key||'') : (ep.url||''))}">
+          <input type="${(type==='gemini'||type==='openai'||type==='anthropic')?'password':'text'}" id="ep_url_${i}" value="${escapeHtml((type==='gemini'||type==='openai'||type==='anthropic') ? '' : (ep.url||''))}" ${(type==='gemini'||type==='openai'||type==='anthropic') ? 'readonly placeholder="' + escapeHtml(epKeyStatus(ep)) + '"' : ''}>
         </div>
       </div>
       <div class="grid3">
@@ -3232,6 +3271,8 @@ function renderEndpoints(endpoints) {
       <div class="ep-think-msg" id="ep_think_msg_${i}"></div>
       <div class="btn-row" style="margin-top:10px">
         <button class="btn btn-green" id="ep_test_btn_${i}" onclick="testEndpoint(${i})">Test endpoint</button>
+        ${(type==='gemini'||type==='openai'||type==='anthropic') ? `<button class="btn btn-dim" style="font-size:10px;padding:3px 10px" onclick="openCredentialEntry(null, ${i})">Enter key&hellip;</button>` : ''}
+        ${(type==='gemini'||type==='openai'||type==='anthropic') ? `<button class="btn btn-dim" style="font-size:10px;padding:3px 10px" onclick="openCredentialReveal(null, ${i})">Reveal key&hellip;</button><button class="btn btn-dim cs-conv" data-ep="${i}" style="font-size:10px;padding:3px 10px" onclick="credstoreConvert(null, null, null, this, ${i})">Move to store</button><span class="cs-enc-out" style="font-family:var(--mono);font-size:11px;align-self:center"></span>` : ''}
         <span class="hint" style="font-size:10px;align-self:center">Sends one made-up alert with this card's current settings (saved or not). One billed call; asks for your authenticator code.</span>
       </div>
       <div class="ep-test-out" id="ep_test_out_${i}" style="display:none"></div>
@@ -3289,7 +3330,12 @@ function epTypeChanged(i) {
   const lbl = document.getElementById(`ep_url_label_${i}`);
   const inp = document.getElementById(`ep_url_${i}`);
   if (lbl) lbl.textContent = cloud ? 'API Key' : 'URL';
-  if (inp) inp.type = cloud ? 'password' : 'text';
+  if (inp) {
+    inp.type = cloud ? 'password' : 'text';
+    inp.readOnly = cloud;
+    if (cloud) { inp.value = ''; inp.placeholder = epKeyStatus(currentEndpoints[i]); }
+    else { inp.placeholder = ''; if (!inp.value) inp.value = (currentEndpoints[i] || {}).url || ''; }
+  }
   epLoadModels(i);
   epCheckNow(i);
 }
@@ -3396,7 +3442,7 @@ function readEndpointCard(i) {
     rr_fallback: document.getElementById(`ep_rrfb_${i}`)?.checked || false,
   };
   if (['gemini','openai','anthropic'].includes(type)) {
-    ep.api_key = document.getElementById(`ep_url_${i}`)?.value;
+    ep.api_key = '';   // v1.2 keystore 2a: the server keeps the saved key (by _key_slot)
   } else {
     ep.url = document.getElementById(`ep_url_${i}`)?.value;
     ep.keep_alive = -1;
@@ -3445,6 +3491,220 @@ async function testEndpoint(i) {
     btn.disabled = false;
   }
   epRenderTest(out, r);
+}
+
+// ---------------------------------------------------------------------------
+// v1.2 keystore 2a: no secrets on this page. /api/config sends a status per
+// secret field (config._secrets) instead of the value; keys and passwords are
+// entered in a separate popup (/credential-entry) that sends them straight to
+// the server. Saves send blanks; the server keeps the stored values.
+// ---------------------------------------------------------------------------
+const SECRET_INPUTS = {
+  src_graylog_pass:  'sources.graylog.auth.password',
+  src_ntopng_pass:   'sources.ntopng.auth.password',
+  abuse_api_key:     'enrichment.abuseipdb.api_key',
+  greynoise_api_key: 'enrichment.greynoise.api_key',
+  vt_api_key:        'enrichment.virustotal.api_key',
+  otx_api_key:       'enrichment.otx.api_key',
+  email_password:    'email.password',
+  wazuh_api_pass:    'wazuh_api.password',
+};
+
+function secretStatusText(field) {
+  return ((config && config._secrets) || {})[field] || 'not set';
+}
+
+function applySecretFields() {
+  Object.entries(SECRET_INPUTS).forEach(([id, field]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.value = '';
+    el.readOnly = true;
+    el.placeholder = secretStatusText(field) + ' \u2014 use Enter\u2026 to change';
+  });
+  refreshConvertButtons();
+}
+
+function epKeyStatus(ep) {
+  if (!ep || ep._key_slot === undefined) return 'not set \u2014 Save Config, then Enter key\u2026';
+  return secretStatusText('llm.endpoints[' + ep._key_slot + ']') + ' \u2014 use Enter key\u2026 to change';
+}
+
+// Centre a popup over this browser window (Chrome otherwise puts it in the
+// top-left corner of the screen). Kevin, 2026-12-20.
+function popupFeatures(w, h) {
+  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2));
+  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2));
+  return 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top;
+}
+
+function openCredentialEntry(field, epIndex) {
+  let name = '';
+  if (epIndex !== undefined) {
+    const ep = currentEndpoints[epIndex] || {};
+    if (ep._key_slot === undefined) { alert('Save Config first, then enter the key for this new card.'); return; }
+    field = 'llm.endpoints[' + ep._key_slot + ']';
+    name = ep.name || '';
+  }
+  const w = window.open('/credential-entry?field=' + encodeURIComponent(field) + '&name=' + encodeURIComponent(name),
+                        'jrsoc_credential_entry', popupFeatures(480, 430));
+  if (!w) alert('The browser blocked the pop-up. Allow pop-ups for this page to enter credentials.');
+}
+
+// Called by the Entry popup after a successful save. Updates the status and,
+// when this page was current, its config version so its next Save isn't
+// refused as stale. Never receives the value.
+window.credentialEntered = function (r, quiet) {
+  if (!r || !r.field) return;
+  config._secrets = config._secrets || {};
+  config._secrets[r.field] = r.status;
+  if (config._config_version === r.old_version) config._config_version = r.new_version;
+  applySecretFields();
+  const m = /^llm\\.endpoints\\[(\\d+)\\]$/.exec(r.field);
+  if (m) {
+    currentEndpoints.forEach((ep, i) => {
+      if (ep && String(ep._key_slot) === m[1]) {
+        const inp = document.getElementById(`ep_url_${i}`);
+        if (inp && inp.readOnly) inp.placeholder = epKeyStatus(ep);
+      }
+    });
+  }
+  refreshConvertButtons();
+  if (quiet) return;
+  showStatus('[OK] ' + r.field + ' ' + (r.status === 'not set' ? 'cleared' : 'saved') +
+             ' \u2014 jrSOCtriage uses it after the next restart', 'ok', activeConfigStatusId());
+};
+
+// Move one credential (field, or endpoint card epIndex) or all of them
+// (field and epIndex both null, direction given) between config.json and
+// the credential store. TOTP-gated; values never come to this page.
+async function credstoreConvert(field, direction, sfx, btn, epIndex) {
+  const body = {};
+  let label;
+  if (epIndex !== undefined) {
+    const ep = currentEndpoints[epIndex] || {};
+    if (ep._key_slot === undefined) { alert('Save Config first - this card is not in the saved config yet.'); return; }
+    field = 'llm.endpoints[' + ep._key_slot + ']';
+    body.endpoint_name = ep.name || '';
+  }
+  if (field) {
+    const st = secretStatusText(field);
+    if (st.indexOf('stored') !== 0) { alert('Nothing stored for ' + field + ' yet - use Enter first.'); return; }
+    direction = st.indexOf('encrypted') >= 0 ? 'to_plaintext' : 'to_store';
+    body.field = field;
+    label = field + (body.endpoint_name ? ' (' + body.endpoint_name + ')' : '');
+  } else {
+    label = 'ALL stored credentials';
+  }
+  body.direction = direction;
+  const what = direction === 'to_store' ? 'Move ' + label + ' into the encrypted credential store'
+                                        : 'Move ' + label + ' back to config.json (PLAINTEXT on disk)';
+  const code = prompt(what + '.\\nIt is in use after the next jrSOCtriage restart.\\n\\nEnter the current 6-digit code from your authenticator app:');
+  if (code === null) return;
+  body.totp = code.trim();
+  const out = btn ? btn.nextElementSibling : document.getElementById('cs_all_out_' + sfx);
+  if (btn) btn.disabled = true;
+  if (out) { if (!btn) out.style.display = 'block'; out.textContent = '...'; }
+  let r;
+  try {
+    const res = await authFetch('/api/credential/convert', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    r = await res.json();
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  if (r.old_version && config._config_version === r.old_version) config._config_version = r.new_version;
+  (r.results || []).forEach(x => { if (x.ok) credentialEntered({ field: x.field_key, status: x.status }, true); });
+  refreshConvertButtons();
+  if (!out) return;
+  if (btn) {
+    const x = (r.results || [])[0];
+    out.innerHTML = (x && x.ok) ? `<span class="c-ok">OK</span> ${escapeHtml(x.status)} &mdash; in use after restart`
+                                : `<span class="c-fail">x</span> ${escapeHtml((x && x.error) || r.error || 'failed')}`;
+    return;
+  }
+  const NL = String.fromCharCode(10);
+  let html = r.error ? `<span class="c-fail">x ${escapeHtml(r.error)}</span>` + NL : '';
+  (r.results || []).forEach(x => {
+    html += x.ok ? `<span class="c-ok">OK  </span> ${escapeHtml(x.field)}  ->  ${escapeHtml(x.status)}` + NL
+                 : `<span class="c-fail">FAIL</span> ${escapeHtml(x.field)}  ${escapeHtml(x.error || '')}` + NL;
+  });
+  if (r.summary) html += NL + escapeHtml(r.summary) + NL;
+  out.innerHTML = html;
+}
+
+// Lists every credential still in plaintext: secret fields in config.json,
+// other password/key/token-looking values in config.json, and config.json
+// backups in the install folder that hold plaintext credentials. Field and
+// file names only - never a value.
+async function credstorePlaintextCheck(sfx) {
+  const out = document.getElementById('cs_all_out_' + sfx);
+  out.style.display = 'block';
+  out.textContent = '...';
+  let r;
+  try {
+    r = await (await authFetch('/api/credential/plaintext-check', { method: 'POST' })).json();
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  const NL = String.fromCharCode(10);
+  if (!r.ok) { out.innerHTML = `<span class="c-fail">x ${escapeHtml(r.error || 'failed')}</span>`; return; }
+  let html = '';
+  (r.plaintext || []).forEach(f => { html += `<span class="c-fail">PLAINTEXT</span> ${escapeHtml(f)}` + NL; });
+  (r.other || []).forEach(f => { html += `<span class="c-warn">PLAINTEXT</span> ${escapeHtml(f)}  (not a field the store manages)` + NL; });
+  (r.backups || []).forEach(b => { html += `<span class="c-warn">BACKUP   </span> ${escapeHtml(b.file)}: ${b.count} plaintext credential(s)` + NL; });
+  html += (html ? NL : '') + escapeHtml(r.summary) + NL;
+  out.innerHTML = html;
+}
+
+function openCredentialReveal(field, epIndex) {
+  let name = '';
+  if (epIndex !== undefined) {
+    const ep = currentEndpoints[epIndex] || {};
+    if (ep._key_slot === undefined) { alert('Save Config first - this card is not in the saved config yet.'); return; }
+    field = 'llm.endpoints[' + ep._key_slot + ']';
+    name = ep.name || '';
+  }
+  if (secretStatusText(field).indexOf('stored') !== 0) { alert('Nothing stored for ' + field + '.'); return; }
+  const w = window.open('/credential-reveal?field=' + encodeURIComponent(field) + '&name=' + encodeURIComponent(name),
+                        'jrsoc_credential_reveal', popupFeatures(520, 380));
+  if (!w) alert('The browser blocked the pop-up. Allow pop-ups for this page to reveal credentials.');
+}
+
+// Label each per-field Move button for the field's current status.
+function refreshConvertButtons() {
+  document.querySelectorAll('button.cs-conv').forEach(b => {
+    let field = b.dataset.field;
+    if (b.dataset.ep !== undefined) {
+      const ep = currentEndpoints[+b.dataset.ep] || {};
+      field = ep._key_slot === undefined ? null : 'llm.endpoints[' + ep._key_slot + ']';
+    }
+    const st = field ? secretStatusText(field) : 'not set';
+    b.textContent = st.indexOf('encrypted') >= 0 ? 'Move to config.json' : 'Move to store';
+    b.disabled = st.indexOf('stored') !== 0;
+  });
+}
+
+// Startup credential problems reported by the pipeline (stage 2b): shown as
+// a popup on page load while any exist.
+async function checkCredentialStatus() {
+  let r;
+  try { r = await (await authFetch('/api/credential/status')).json(); } catch (e) { return; }
+  if (!r || !r.problems || !r.problems.length) return;
+  let html = '<div style="font-weight:600;color:var(--red);margin-bottom:8px">Credential problems at the last jrSOCtriage start (' + escapeHtml(r.time || '') + ')</div>';
+  r.problems.forEach(p => {
+    html += '<div style="margin:6px 0">' + escapeHtml(p.field) + ' (' + escapeHtml(p.name) + '): ' + escapeHtml(p.error) +
+            '<br><span style="color:var(--amber)">' + escapeHtml(p.action) + '</span></div>';
+  });
+  html += '<div style="margin-top:10px;color:var(--textdim)">Fix the credential (Enter, or move it back to config.json), then restart jrSOCtriage.</div>' +
+          '<div style="text-align:right;margin-top:12px"><button class="btn btn-dim" id="cred-status-ok">OK</button></div>';
+  const d = document.createElement('div');
+  d.id = 'cred-status-pop';
+  d.style.cssText = 'position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:9999;max-width:640px;background:var(--bg2,#161b22);border:2px solid var(--red);border-radius:6px;padding:16px;font-family:var(--mono);font-size:12px;box-shadow:0 8px 30px rgba(0,0,0,.6)';
+  d.innerHTML = html;
+  document.body.appendChild(d);
+  document.getElementById('cred-status-ok').onclick = () => d.remove();
 }
 
 function epRenderTest(out, r) {
@@ -3547,7 +3807,7 @@ function loadPathFields(paths, logging) {
 }
 
 async function loadDefaults() {
-  if (!confirm('Load default config template? This resets the ENTIRE config.json to defaults - the fields on BOTH sub-tabs, AND the Wazuh API settings shown on the Hosts tab. The defaults are generic placeholders; many settings (endpoints, paths, keys, email) will not work until edited for your environment. Nothing is written until you click Save Config.')) return;
+  if (!confirm('Load default config template? This resets the ENTIRE config.json to defaults - the fields on BOTH sub-tabs, AND the Wazuh API settings shown on the Hosts tab. The defaults are generic placeholders; many settings (endpoints, paths, email) will not work until edited for your environment. Stored keys and passwords for sources, enrichment, email and the Wazuh API are kept; endpoint keys go with the endpoints. Nothing is written until you click Save Config.')) return;
   const res = await authFetch('/api/config/default');
   config = await res.json();
   populateConfigFields(config);
@@ -3816,6 +4076,7 @@ async function saveConfig() {
 
   const res = await authFetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(config) });
   const data = await res.json();
+  if (data.ok && data.config_version) config._config_version = data.config_version;
   showStatus(data.ok ? '[OK] Saved' : '[ERR] ' + data.error, data.ok ? 'ok' : 'err', activeConfigStatusId());
 }
 
@@ -4065,6 +4326,7 @@ async function saveWazuhApi() {
     };
     const res = await authFetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(config) });
     const data = await res.json();
+    if (data.ok && data.config_version) config._config_version = data.config_version;
     return !!data.ok;
   } catch (e) {
     return false;
@@ -4086,6 +4348,7 @@ function populateWazuhApi(config) {
   if (pass) pass.value = w.password || '';
   if (dns)  dns.value  = w.dns_server || '';
   if (ssl)  ssl.checked = w.verify_ssl !== false;
+  applySecretFields();
 }
 
 // ---------------------------------------------------------------------------
@@ -4769,7 +5032,7 @@ function renderRules() {
         <button class="btn btn-red" style="font-size:10px;padding:3px 10px" onclick="removeRule(${i})">Remove</button>
       </div>
       <div class="grid3">
-        <div class="field"><label>Rule ID</label><input type="text" id="r_id_${i}" value="${escapeHtml(r.rule_id||'')}"></div>
+        <div class="field"><label>Rule ID</label><input type="text" id="r_id_${i}" value="${escapeHtml(r.rule_id||'')}"><div class="hint" style="color:var(--text);font-style:normal;margin-top:6px">Wazuh rule ID. For one Suricata signature: 86601, a colon, then the signature ID (e.g. 86601:2027766).</div></div>
         <div class="field"><label>Dedup Silence (sec)</label><input type="number" id="r_dedup_${i}" value="${escapeHtml(r.dedup_silence_seconds||3600)}"></div>
         <div class="field"><label>Max Escalations/Hour</label><input type="number" id="r_max_${i}" value="${escapeHtml(r.max_escalations_per_hour||'')}"></div>
       </div>
@@ -5537,6 +5800,7 @@ let currentUser = '';
 // Init — load config on page load
 // ---------------------------------------------------------------------------
 loadConfig();
+checkCredentialStatus();
 authFetch('/api/auth/me').then(r => r.json()).then(d => { currentUser = d.username || ''; }).catch(() => {});
 
 // Initialize scroll buttons visibility for the default-active panel.
@@ -5845,6 +6109,158 @@ def logout():
     return redirect("/login")
 
 
+CREDENTIAL_ENTRY_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Enter credential - jrSOCtriage</title>
+<style>
+  body { background:#0d1117; color:#c9d1d9; font-family: ui-monospace, Menlo, Consolas, monospace; font-size:13px; margin:0; padding:18px; }
+  h1 { font-size:14px; color:#f0883e; letter-spacing:1px; text-transform:uppercase; margin:0 0 6px 0; }
+  .what { color:#8b949e; margin-bottom:14px; word-break:break-all; }
+  label { display:block; color:#8b949e; font-size:11px; text-transform:uppercase; letter-spacing:1px; margin:12px 0 4px 0; }
+  input[type=password], input[type=text] { width:100%; box-sizing:border-box; background:#161b22; border:1px solid #30363d; border-radius:4px; color:#c9d1d9; padding:8px; font-family:inherit; }
+  .row { display:flex; gap:8px; margin-top:16px; align-items:center; }
+  button { background:#21262d; border:1px solid #30363d; color:#c9d1d9; border-radius:4px; padding:7px 14px; font-family:inherit; cursor:pointer; }
+  button.go { background:#238636; border-color:#2ea043; color:#fff; }
+  .hint { color:#8b949e; font-size:11px; line-height:1.5; margin-top:10px; }
+  #msg { margin-top:12px; min-height:1.4em; }
+  .ok { color:#3fb950; } .err { color:#f85149; }
+</style></head><body>
+<h1>Enter credential</h1>
+<div class="what">{{ field }}{% if name %} &mdash; {{ name }}{% endif %}</div>
+<form id="f" autocomplete="off" onsubmit="event.preventDefault(); go(false);">
+  <label for="v">New value</label>
+  <input type="password" id="v" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore>
+  <label for="t">Authenticator code</label>
+  <input type="text" id="t" inputmode="numeric" maxlength="6" autocomplete="one-time-code" data-lpignore="true" data-1p-ignore data-bwignore>
+  <div class="row">
+    <button type="submit" class="go">Save</button>
+    <button type="button" onclick="go(true)">Clear stored value</button>
+    <button type="button" onclick="window.close()">Cancel</button>
+  </div>
+</form>
+<div id="msg"></div>
+<div class="hint">The value goes straight to the server and is never shown on the Config page.
+A field in the credential store is replaced there; otherwise it is saved to config.json.
+jrSOCtriage uses it after the next restart.</div>
+<script>
+const FIELD = {{ field|tojson }};
+const NAME = {{ name|tojson }};
+async function go(clear) {
+  const v = document.getElementById('v');
+  const t = document.getElementById('t');
+  const msg = document.getElementById('msg');
+  const value = clear ? '' : v.value;
+  if (!clear && !value) { msg.className = 'err'; msg.textContent = 'Enter a value, or use Clear stored value.'; return false; }
+  if (clear && !confirm('Clear the stored value for ' + FIELD + '?')) return false;
+  msg.className = ''; msg.textContent = 'Saving...';
+  let r;
+  try {
+    const res = await fetch('/api/credential/set', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ field: FIELD, endpoint_name: NAME, value: value, totp: t.value.trim() }),
+    });
+    if (res.status === 401) { r = { ok: false, error: 'Your session has ended - log in again in the main window.' }; }
+    else { r = await res.json(); }
+  } catch (e) {
+    r = { ok: false, error: String(e) };
+  }
+  v.value = ''; t.value = '';
+  if (r.ok) {
+    try { if (window.opener && !window.opener.closed && window.opener.credentialEntered) window.opener.credentialEntered(r); } catch (e) {}
+    msg.className = 'ok';
+    msg.textContent = (clear ? 'Cleared.' : 'Saved.') + ' jrSOCtriage uses it after the next restart. This window closes in a few seconds.';
+    setTimeout(() => window.close(), 4000);
+  } else {
+    msg.className = 'err'; msg.textContent = r.error || 'Failed.';
+  }
+  return false;
+}
+</script>
+</body></html>
+"""
+
+
+CREDENTIAL_REVEAL_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Reveal credential - jrSOCtriage</title>
+<style>
+  body { background:#0d1117; color:#c9d1d9; font-family: ui-monospace, Menlo, Consolas, monospace; font-size:13px; margin:0; padding:18px; }
+  h1 { font-size:14px; color:#f0883e; letter-spacing:1px; text-transform:uppercase; margin:0 0 6px 0; }
+  .what { color:#8b949e; margin-bottom:14px; word-break:break-all; }
+  label { display:block; color:#8b949e; font-size:11px; text-transform:uppercase; letter-spacing:1px; margin:12px 0 4px 0; }
+  input { width:100%; box-sizing:border-box; background:#161b22; border:1px solid #30363d; border-radius:4px; color:#c9d1d9; padding:8px; font-family:inherit; }
+  .row { display:flex; gap:8px; margin-top:12px; align-items:center; }
+  button { background:#21262d; border:1px solid #30363d; color:#c9d1d9; border-radius:4px; padding:7px 14px; font-family:inherit; cursor:pointer; }
+  button.go { background:#238636; border-color:#2ea043; color:#fff; }
+  .hint { color:#8b949e; font-size:11px; line-height:1.5; margin-top:10px; }
+  #msg { margin-top:12px; min-height:1.4em; }
+  .ok { color:#3fb950; } .err { color:#f85149; }
+  [hidden] { display:none !important; }
+</style></head><body>
+<h1>Reveal credential</h1>
+<div class="what">{{ field }}{% if name %} &mdash; {{ name }}{% endif %}</div>
+<form id="tf" hidden autocomplete="off" onsubmit="event.preventDefault(); reveal();">
+  <label for="t">Authenticator code</label>
+  <input type="text" id="t" inputmode="numeric" maxlength="6" autocomplete="one-time-code" data-lpignore="true" data-1p-ignore data-bwignore>
+  <div class="row"><button type="submit" class="go">Reveal</button><button type="button" onclick="window.close()">Cancel</button></div>
+</form>
+<div id="vbox" hidden>
+  <label>Value <span id="st"></span></label>
+  <input type="password" id="v" readonly data-lpignore="true" data-1p-ignore data-bwignore autocomplete="off">
+  <div class="row">
+    <button type="button" id="show" onclick="toggleShow()">Show</button>
+    <button type="button" class="go" onclick="copyIt()">Copy</button>
+    <button type="button" onclick="window.close()">Close</button>
+  </div>
+</div>
+<div id="msg"></div>
+<div class="hint">Hidden and closed after 30 seconds. Every reveal is logged.</div>
+<script>
+const FIELD = {{ field|tojson }};
+const NAME = {{ name|tojson }};
+async function reveal() {
+  const t = document.getElementById('t');
+  const msg = document.getElementById('msg');
+  msg.className = ''; msg.textContent = '';
+  let r;
+  try {
+    const res = await fetch('/api/credential/reveal', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ field: FIELD, endpoint_name: NAME, totp: t.value.trim() }),
+    });
+    if (res.status === 401) { r = { ok: false, error: 'Your session has ended - log in again in the main window.' }; }
+    else { r = await res.json(); }
+  } catch (e) { r = { ok: false, error: String(e) }; }
+  t.value = '';
+  if (r.ok) {
+    document.getElementById('tf').hidden = true;
+    document.getElementById('vbox').hidden = false;
+    document.getElementById('v').value = r.value;
+    document.getElementById('st').textContent = '(' + r.status + ')';
+    r.value = null;
+    setTimeout(() => { document.getElementById('v').value = ''; window.close(); }, 30000);
+    return;
+  }
+  if (r.totp_required) document.getElementById('tf').hidden = false;
+  if (r.error) { msg.className = 'err'; msg.textContent = r.error; }
+}
+function toggleShow() {
+  const v = document.getElementById('v'), b = document.getElementById('show');
+  v.type = v.type === 'password' ? 'text' : 'password';
+  b.textContent = v.type === 'password' ? 'Show' : 'Hide';
+}
+async function copyIt() {
+  const v = document.getElementById('v'), msg = document.getElementById('msg');
+  try { await navigator.clipboard.writeText(v.value); }
+  catch (e) { const t = v.type; v.type = 'text'; v.select(); document.execCommand('copy'); v.type = t; v.setSelectionRange(0, 0); }
+  msg.className = 'ok'; msg.textContent = 'Copied.';
+}
+reveal();
+</script>
+</body></html>
+"""
+
+
 CHANGE_PASSWORD_HTML = """<!DOCTYPE html>
 <html>
 <head>
@@ -6006,11 +6422,17 @@ def api_config():
         # User values always win; defaults only fill gaps.
         defaults = _default_config_template()
         merged = _deep_merge(defaults, data)
-        return jsonify(merged)
+        # v1.2 keystore 2a: secrets never go to the browser - a status per
+        # secret field instead, plus the file version for the save check.
+        view = _secrets_view(merged)
+        view["_config_version"] = _config_file_version(paths["config"])
+        return _no_store(jsonify(view))
     try:
         data, err = get_request_json_or_error()
         if err:
             return err
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "Config must be a JSON object."})
         # Minimal v1.0 server-side guard for the small set of fields where
         # we've seen client-side bugs cause silent value corruption (the
         # JS-falsy-coercion class — `0 || 6` returning 6, etc.). This is
@@ -6032,10 +6454,204 @@ def api_config():
         # meaningful (disables lag emission). Guard against JS-falsy
         # coercion turning a deliberate 0 into the default 30.
         _coerce_critical_int(data, "observability", "lag_log_interval_seconds", default=30, lo=0, hi=3600)
-        save_json(paths["config"], data)
-        return jsonify({"ok": True})
+        # v1.2 keystore 2a: secrets come from the file as it is NOW, never
+        # from the browser (which only ever has statuses). Read, merge and
+        # write under the store lock, so a credential entered or rotated at
+        # the same moment is never overwritten. A page loaded before
+        # someone else saved is refused rather than writing over their
+        # change; the browser's own Enter popup updates its version.
+        holder = credstore.make_holder("via interface", session.get("username", ""), "Config save")
+        try:
+            with credstore.store_lock(holder, wait_s=5):
+                current_version = _config_file_version(paths["config"])
+                sent_version = data.get("_config_version")
+                if sent_version is not None and sent_version != current_version:
+                    return jsonify({"ok": False, "error": "config.json was changed since this page was loaded. "
+                                                          "Reload the page and make your changes again."})
+                saved = load_json(paths["config"], {})
+                if saved.get("_error"):
+                    return jsonify({"ok": False, "error": "Could not read the saved config.json: " + saved["_error"]})
+                _merge_saved_secrets(data, saved)
+                gone = credstore.referenced_names(saved) - credstore.referenced_names(data)
+                save_json(paths["config"], data)
+                new_version = _config_file_version(paths["config"])
+                # A removed card's store file goes too - only after the new
+                # config.json is committed (Kevin, 2026-12-20).
+                for name in sorted(gone):
+                    try:
+                        credstore.delete_credential(name)
+                        logger.info(f"Credential store file {name} deleted: no longer referenced after Config save "
+                                    f"by user:{session.get('username', '')}")
+                    except (credstore.CredstoreError, OSError) as e:
+                        logger.warning(f"Credential store file {name} is no longer referenced but could not be "
+                                       f"deleted: {e}")
+        except credstore.StoreBusy as e:
+            return jsonify({"ok": False, "error": f"Config is {e} - try again."})
+        return jsonify({"ok": True, "config_version": new_version})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
+
+
+# ---------------------------------------------------------------------------
+# v1.2 keystore stage 2a (Kevin, 2026-12-20): no secrets in the browser.
+# The Config tab gets a status per secret field ("stored (plaintext)" /
+# "not set"); a key or password is entered in a separate popup that sends it
+# straight to the server (/api/credential/set) and gets nothing back; saves
+# merge the secrets from the file on the server. Field catalog:
+# credstore.SECRET_FIELDS plus the cloud endpoints' api_key. Endpoints carry
+# "_key_slot" (their position in the saved file when the page loaded) so a
+# save or a test can find the right saved key; the version check makes a
+# stale slot impossible.
+# ---------------------------------------------------------------------------
+_CLOUD_EP_TYPES = set(credstore.CLOUD_ENDPOINT_TYPES)
+_STATIC_SECRET_KEYS = {".".join(k): k for k, _b in credstore.SECRET_FIELDS}
+_EP_FIELD_RE = re.compile(r"llm\.endpoints\[(\d{1,3})\]")
+
+
+def _config_file_version(path):
+    """Short hash of config.json's bytes; '' if unreadable."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def _secret_status(value):
+    if credstore.ref_name(value):
+        return "stored (encrypted)"
+    if isinstance(value, str) and value:
+        return "stored (plaintext)"
+    return "not set"
+
+
+def _set_secret(cfg, field, value):
+    """Set one secret field in cfg (in place); creates missing parents for
+    the fixed fields. Endpoint fields must already exist."""
+    m = _EP_FIELD_RE.fullmatch(field)
+    if m:
+        cfg["llm"]["endpoints"][int(m.group(1))]["api_key"] = value
+        return
+    keys = _STATIC_SECRET_KEYS[field]
+    parent = cfg
+    for k in keys[:-1]:
+        if not isinstance(parent.get(k), dict):
+            parent[k] = {}
+        parent = parent[k]
+    parent[keys[-1]] = value
+
+
+def _get_secret(cfg, field):
+    m = _EP_FIELD_RE.fullmatch(field)
+    if m:
+        eps = credstore.get_path(cfg, ("llm", "endpoints"))
+        i = int(m.group(1))
+        return eps[i].get("api_key") if isinstance(eps, list) and i < len(eps) and isinstance(eps[i], dict) else None
+    return credstore.get_path(cfg, _STATIC_SECRET_KEYS[field])
+
+
+def _check_endpoint_field(cfg, field, endpoint_name):
+    """None if field is not an endpoint field or matches the saved endpoint's
+    name and is a cloud type; else an error string."""
+    m = _EP_FIELD_RE.fullmatch(field)
+    if not m:
+        return None
+    eps = credstore.get_path(cfg, ("llm", "endpoints"))
+    idx = int(m.group(1))
+    ep = eps[idx] if isinstance(eps, list) and idx < len(eps) else None
+    if not isinstance(ep, dict) or ep.get("name", "") != str(endpoint_name or ""):
+        return "This card doesn't match the saved config - Save Config, reload, then try again."
+    if not _is_cloud_ep(ep):
+        return "This endpoint type doesn't use an API key."
+    return None
+
+
+def _plain_value(raw):
+    """(value, error): a plaintext secret as is, or a store reference
+    decrypted. For the interface's own uses (tests, reveal, Wazuh import)."""
+    name = credstore.ref_name(raw)
+    if name:
+        try:
+            return credstore.read_credential(name), None
+        except credstore.CredstoreError as e:
+            return "", f"the stored credential {name} can't be read: {e}"
+    return (raw if isinstance(raw, str) else ""), None
+
+
+def _is_cloud_ep(ep):
+    return isinstance(ep, dict) and str(ep.get("type", "")).lower() in _CLOUD_EP_TYPES
+
+
+def _secrets_view(cfg):
+    """A copy of cfg for the browser: every secret blanked, a _secrets map of
+    statuses, and _key_slot on each endpoint."""
+    out = copy.deepcopy(cfg)
+    status = {}
+    for field, keys in _STATIC_SECRET_KEYS.items():
+        parent = credstore.get_path(out, keys[:-1])
+        if isinstance(parent, dict):
+            status[field] = _secret_status(parent.get(keys[-1]))
+            if keys[-1] in parent:
+                parent[keys[-1]] = ""
+        else:
+            status[field] = "not set"
+    eps = credstore.get_path(out, ("llm", "endpoints"))
+    if isinstance(eps, list):
+        for i, ep in enumerate(eps):
+            if not isinstance(ep, dict):
+                continue
+            ep["_key_slot"] = i
+            if _is_cloud_ep(ep):
+                status[f"llm.endpoints[{i}]"] = _secret_status(ep.get("api_key"))
+            if "api_key" in ep:
+                ep["api_key"] = ""
+    out["_secrets"] = status
+    return out
+
+
+def _merge_saved_secrets(data, saved):
+    """Put the saved secrets into a config posted by the browser, in place.
+    Whatever the browser sent for a secret is ignored: secrets change only
+    through /api/credential/set. An endpoint keeps the key of the saved
+    endpoint at its _key_slot; a card added in the browser has no key."""
+    for field, keys in _STATIC_SECRET_KEYS.items():
+        parent = credstore.get_path(data, keys[:-1])
+        if not isinstance(parent, dict):
+            continue
+        sv = credstore.get_path(saved, keys)
+        if sv is not None:
+            parent[keys[-1]] = sv
+        elif keys[-1] in parent:
+            parent[keys[-1]] = ""
+    saved_eps = credstore.get_path(saved, ("llm", "endpoints"))
+    saved_eps = saved_eps if isinstance(saved_eps, list) else []
+    eps = credstore.get_path(data, ("llm", "endpoints"))
+    if isinstance(eps, list):
+        for ep in eps:
+            if not isinstance(ep, dict):
+                continue
+            slot = ep.pop("_key_slot", None)
+            src = None
+            if isinstance(slot, int) and not isinstance(slot, bool) and 0 <= slot < len(saved_eps):
+                src = saved_eps[slot] if isinstance(saved_eps[slot], dict) else None
+            if src is not None and "api_key" in src:
+                ep["api_key"] = src["api_key"]
+            elif "api_key" in ep:
+                ep["api_key"] = ""
+    data.pop("_secrets", None)
+    data.pop("_config_version", None)
+
+
+def _saved_endpoint_key(slot):
+    """(key, error) for the saved endpoint at slot - plaintext or decrypted
+    from the store - for the LLM test. ('', None) when there is none."""
+    if not isinstance(slot, int) or isinstance(slot, bool):
+        return "", None
+    saved = load_json(get_paths(CONFIG_PATH)["config"], {})
+    eps = credstore.get_path(saved, ("llm", "endpoints"))
+    if isinstance(eps, list) and 0 <= slot < len(eps) and isinstance(eps[slot], dict):
+        return _plain_value(eps[slot].get("api_key"))
+    return "", None
 
 
 def _coerce_critical_int(data, section, key, default, lo, hi):
@@ -6290,6 +6906,9 @@ def api_genpaths():
 @app.route("/api/config/default")
 @require_auth
 def api_config_default():
+    # (v1.2 keystore 2a: see the end of this function - defaults are sent
+    # as a secrets view whose statuses come from the saved file, because a
+    # save keeps the stored keys and passwords.)
     """Return a complete default config template."""
     template = _default_config_template()
     # Include a sample endpoint for discoverability
@@ -6299,7 +6918,13 @@ def api_config_default():
          "timeout_seconds": 60, "keep_alive": -1, "max_concurrent": 1,
          "anonymize": False}
     ]
-    return jsonify(template)
+    cfg_path = get_paths(CONFIG_PATH)["config"]
+    view = _secrets_view(template)
+    saved_status = _secrets_view(load_json(cfg_path, {}))["_secrets"]
+    for field in _STATIC_SECRET_KEYS:
+        view["_secrets"][field] = saved_status.get(field, "not set")
+    view["_config_version"] = _config_file_version(cfg_path)
+    return _no_store(jsonify(view))
 
 
 @app.route("/api/hosts", methods=["GET", "POST"])
@@ -6371,6 +6996,17 @@ def _ensure_role_stubs(roles_path, hosts_data):
     return new_names
 
 
+def _resolve_wazuh_password(config):
+    """Decrypt wazuh_api.password in place if it is a store reference.
+    Returns an error string, or None."""
+    w = config.get("wazuh_api")
+    if isinstance(w, dict) and credstore.ref_name(w.get("password")):
+        w["password"], err = _plain_value(w["password"])
+        if err:
+            return "Wazuh API password: " + err
+    return None
+
+
 @app.route("/api/wazuh/import-preview", methods=["POST"])
 @require_auth
 def api_wazuh_import_preview():
@@ -6396,6 +7032,9 @@ def api_wazuh_import_preview():
         return jsonify({"ok": False,
                         "error": f"Wazuh import module unavailable: {e}"})
     config = load_json(paths["config"], {})
+    werr = _resolve_wazuh_password(config)
+    if werr:
+        return jsonify({"ok": False, "error": werr})
     hosts = load_json(paths["hosts"], {"hosts": [], "networks": []})
     result, err = wazuh_import.import_preview(config, hosts)
     if err:
@@ -6427,6 +7066,9 @@ def api_wazuh_renumber_preview():
     body = request.get_json(silent=True) or {}
     include_blank = bool(body.get("include_blank", False))
     config = load_json(paths["config"], {})
+    werr = _resolve_wazuh_password(config)
+    if werr:
+        return jsonify({"ok": False, "error": werr})
     hosts = load_json(paths["hosts"], {"hosts": [], "networks": []})
     result, err = wazuh_import.renumber_preview(config, hosts,
                                                 include_blank=include_blank)
@@ -6688,9 +7330,19 @@ def api_llm_test():
         return err
     if not isinstance(data, dict) or not isinstance(data.get("endpoint"), dict):
         return jsonify({"ok": False, "error": "Request must include the endpoint's settings."})
-    ep = data["endpoint"]
+    ep = dict(data["endpoint"])
     totp = str(data.get("totp") or "").strip()
     username = session.get("username", "")
+    # v1.2 keystore 2a: the browser never has the key. The card carries the
+    # slot of its saved endpoint; the saved key is filled in here.
+    slot = ep.pop("_key_slot", None)
+    if _is_cloud_ep(ep):
+        ep["api_key"], key_err = _saved_endpoint_key(slot)
+        if key_err:
+            return jsonify({"ok": False, "error": "Can't use this endpoint's key: " + key_err})
+        if not ep["api_key"]:
+            return jsonify({"ok": False, "error": "No saved API key for this endpoint - Save Config, then "
+                                                  "use Enter key to set it."})
     secret = str(ep.get("api_key") or "").strip()
 
     if not re.fullmatch(r"\d{6}", totp):
@@ -6739,6 +7391,395 @@ def api_llm_test():
         return jsonify(_strip_secret({"ok": False, "error": f"Failed to run test: {e}"}, secret))
     finally:
         _llm_test_lock.release()
+
+
+def _no_store(resp):
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _totp_gate(bucket, totp):
+    """None if the current user's TOTP code is good, else an error string.
+    Same replay-guarded verifier and rate limiter as the LLM test."""
+    username = session.get("username", "")
+    if not re.fullmatch(r"\d{6}", totp or ""):
+        return "Enter the 6-digit code from your authenticator app."
+    rate_key = _login_rate_key(request.remote_addr or "unknown", bucket + ":" + username)
+    allowed, rl_msg = _check_login_rate_limit(rate_key)
+    if not allowed:
+        return rl_msg.replace("login attempts", "attempts")
+    user = get_user(username)
+    ok = bool(user) and _verify_totp_no_replay(username, user.get("totp_secret", ""), totp)
+    _record_login_result(rate_key, ok)
+    if not ok:
+        return ("Authenticator code not accepted (wrong, expired, or already used - each code works "
+                "once; wait for the next one).")
+    return None
+
+
+def _field_label_ok(field):
+    return field in _STATIC_SECRET_KEYS or bool(_EP_FIELD_RE.fullmatch(field or ""))
+
+
+# ---------------------------------------------------------------------------
+# Credential operations shared by the web routes and the SSH commands
+# (v1.2 keystore 2c). Same lock, same order of steps, same rotation in place,
+# whichever way they are started.
+# ---------------------------------------------------------------------------
+class _CredOpError(Exception):
+    """A credential operation was refused; the message is for the user and
+    never contains a secret."""
+
+
+def _cred_set(field, value, endpoint_name, holder, wait_s):
+    """Set (or, with value '', clear) one secret. A field that lives in the
+    store is rotated in place (same name; config.json untouched); clearing a
+    stored field deletes its file after config.json is committed; otherwise
+    the value is saved to config.json. Returns a dict for the caller."""
+    cfg_path = get_paths(CONFIG_PATH)["config"]
+    try:
+        with credstore.store_lock(holder, wait_s=wait_s):
+            old_version = _config_file_version(cfg_path)
+            cfg = load_json(cfg_path, {})
+            if cfg.get("_error"):
+                raise _CredOpError("Could not read the saved config.json.")
+            ep_err = _check_endpoint_field(cfg, field, endpoint_name)
+            if ep_err:
+                raise _CredOpError(ep_err)
+            store_name = credstore.ref_name(_get_secret(cfg, field))
+            if store_name and value:
+                credstore.ensure_ready()
+                credstore.write_credential(store_name, value)
+                return {"status": "stored (encrypted)", "where": f"rotated in credential store {store_name}",
+                        "old_version": old_version, "new_version": old_version}
+            _set_secret(cfg, field, value)
+            save_json(cfg_path, cfg)
+            new_version = _config_file_version(cfg_path)
+            where = "plaintext in config.json"
+            if store_name:      # cleared: the store file goes after the commit
+                credstore.delete_credential(store_name)
+                where = f"cleared; credential store file {store_name} deleted"
+            return {"status": _secret_status(value), "where": where,
+                    "old_version": old_version, "new_version": new_version}
+    except credstore.StoreBusy:
+        raise
+    except (credstore.CredstoreError, OSError) as e:
+        raise _CredOpError(_strip_secret(f"Credential store error: {e}", value))
+
+
+def _cred_convert(field, direction, endpoint_name, holder, wait_s):
+    """Move one secret (field) or every stored secret (field None) between
+    config.json and the credential store.
+
+    to_store:     encrypt to a temp file -> decrypt and verify -> commit the
+                  store file -> config.json field becomes {"credstore": name},
+                  committed once at the end.
+    to_plaintext: decrypt and validate -> config.json field becomes the
+                  value, committed once -> then delete the store file.
+    A crash at any point leaves config.json pointing at something that works;
+    at worst a store file nothing references is left behind."""
+    ok, info = credstore.available()
+    if not ok:
+        raise _CredOpError(f"Credential store not available: {info}")
+    cfg_path = get_paths(CONFIG_PATH)["config"]
+    results, new_files, delete_after = [], [], []
+    try:
+        credstore.ensure_ready()
+        with credstore.store_lock(holder, wait_s=wait_s):
+            old_version = _config_file_version(cfg_path)
+            cfg = load_json(cfg_path, {})
+            if cfg.get("_error"):
+                raise _CredOpError("Could not read the saved config.json.")
+            if field:
+                ep_err = _check_endpoint_field(cfg, field, endpoint_name)
+                if ep_err:
+                    raise _CredOpError(ep_err)
+            slots = [x for x in credstore.iter_secret_slots(cfg) if field is None or x[0] == field]
+            if field and not slots:
+                raise _CredOpError(f"Nothing stored for {field} - set it first.")
+            for key, label, base, raw in slots:
+                name = credstore.ref_name(raw)
+                try:
+                    if direction == "to_store":
+                        if name:
+                            if field:
+                                results.append({"field": label, "field_key": key, "ok": True,
+                                                "status": "stored (encrypted)", "note": "already in the store"})
+                            continue
+                        new = credstore.new_name(base)
+                        credstore.write_credential(new, raw)
+                        new_files.append(new)
+                        _set_secret(cfg, key, credstore.make_ref(new))
+                        results.append({"field": label, "field_key": key, "ok": True,
+                                        "status": "stored (encrypted)", "name": new})
+                    else:
+                        if not name:
+                            if field:
+                                results.append({"field": label, "field_key": key, "ok": True,
+                                                "status": "stored (plaintext)", "note": "already in config.json"})
+                            continue
+                        value = credstore.read_credential(name)
+                        if not value:
+                            raise credstore.CredstoreError(f"{name} decrypted to an empty value")
+                        _set_secret(cfg, key, value)
+                        delete_after.append(name)
+                        results.append({"field": label, "field_key": key, "ok": True,
+                                        "status": "stored (plaintext)", "name": name})
+                except credstore.CredstoreError as e:
+                    results.append({"field": label, "field_key": key, "ok": False, "error": str(e)[:300]})
+            new_version = old_version
+            if new_files or delete_after:
+                try:
+                    save_json(cfg_path, cfg)
+                except Exception:
+                    for n in new_files:          # nothing references them; tidy up
+                        try:
+                            credstore.delete_credential(n)
+                        except Exception:
+                            pass
+                    raise
+                new_version = _config_file_version(cfg_path)
+                for n in delete_after:           # only after config.json no longer points at them
+                    try:
+                        credstore.delete_credential(n)
+                    except (credstore.CredstoreError, OSError) as e:
+                        logger.warning(f"Credential store file {n} moved back to config.json but could not be "
+                                       f"deleted: {e}")
+    except credstore.StoreBusy:
+        raise
+    except (credstore.CredstoreError, OSError) as e:
+        raise _CredOpError(f"Credential store error: {e}")
+    return {"results": results, "moved": len(new_files) + len(delete_after),
+            "failed": sum(1 for r in results if not r["ok"]),
+            "old_version": old_version, "new_version": new_version}
+
+
+@app.route("/api/credential/set", methods=["POST"])
+@require_auth
+def api_credential_set():
+    """v1.2 keystore: set (or clear) one secret, from the Entry popup.
+    TOTP-gated (a hijacked session must not be able to swap a key quietly).
+    The value goes straight to the server and is never sent back."""
+    data, err = get_request_json_or_error()
+    if err:
+        return err
+    if not isinstance(data, dict):
+        return _no_store(jsonify({"ok": False, "error": "Bad request."}))
+    field = str(data.get("field") or "")[:100]
+    value = data.get("value")
+    if not _field_label_ok(field):
+        return _no_store(jsonify({"ok": False, "error": "Unknown credential field."}))
+    if not isinstance(value, str) or len(value) > 4096 or "\n" in value or "\r" in value:
+        return _no_store(jsonify({"ok": False, "error": "The value must be one line of at most 4096 characters."}))
+    if field.endswith("api_key") or field.startswith("llm.endpoints["):
+        value = value.strip()   # pasted API keys often carry a stray space; passwords are kept as typed
+    gate = _totp_gate("credset", str(data.get("totp") or "").strip())
+    if gate:
+        return _no_store(jsonify({"ok": False, "error": gate}))
+    username = session.get("username", "")
+    holder = credstore.make_holder("via interface", username, f"credential entry ({field})")
+    try:
+        r = _cred_set(field, value, data.get("endpoint_name"), holder, wait_s=5)
+    except credstore.StoreBusy as e:
+        return _no_store(jsonify({"ok": False, "error": f"Config is {e} - try again."}))
+    except _CredOpError as e:
+        return _no_store(jsonify({"ok": False, "error": str(e)}))
+    logger.info(f"Credential {'set' if value else 'cleared'} for {field} by user:{username} via interface "
+                f"({r['where']})")
+    return _no_store(jsonify({"ok": True, "field": field, "status": r["status"],
+                              "old_version": r["old_version"], "new_version": r["new_version"]}))
+
+
+@app.route("/credential-entry")
+@require_auth
+def credential_entry_page():
+    """The Entry popup (v1.2 keystore 2a). Its own small page so the key is
+    typed outside the Config page and never sent back to it."""
+    field = request.args.get("field", "")[:100]
+    name = request.args.get("name", "")[:100]
+    if not _field_label_ok(field):
+        return _no_store(Response("Unknown credential field.", status=400, mimetype="text/plain"))
+    resp = Response(render_template_string(CREDENTIAL_ENTRY_HTML, field=field, name=name))
+    return _no_store(resp)
+
+
+@app.route("/api/credential/convert", methods=["POST"])
+@require_auth
+def api_credential_convert():
+    """v1.2 keystore: move one secret ("field") or every stored secret (no
+    field) between config.json and the credential store. TOTP-gated. See
+    _cred_convert for the order of steps."""
+    data, err = get_request_json_or_error()
+    if err:
+        return err
+    if not isinstance(data, dict):
+        return _no_store(jsonify({"ok": False, "error": "Bad request."}))
+    field = data.get("field")
+    field = str(field)[:100] if field else None
+    direction = data.get("direction")
+    if direction not in ("to_store", "to_plaintext"):
+        return _no_store(jsonify({"ok": False, "error": "Unknown direction."}))
+    if field is not None and not _field_label_ok(field):
+        return _no_store(jsonify({"ok": False, "error": "Unknown credential field."}))
+    gate = _totp_gate("credconv", str(data.get("totp") or "").strip())
+    if gate:
+        return _no_store(jsonify({"ok": False, "error": gate}))
+    username = session.get("username", "")
+    what = field or "all"
+    holder = credstore.make_holder("via interface", username, f"credential move {direction} ({what})")
+    try:
+        r = _cred_convert(field, direction, data.get("endpoint_name"), holder, wait_s=5)
+    except credstore.StoreBusy as e:
+        return _no_store(jsonify({"ok": False, "error": f"Credential store {e} - try again."}))
+    except _CredOpError as e:
+        return _no_store(jsonify({"ok": False, "error": str(e)}))
+    results = r["results"]
+    logger.info(f"Credential move {direction} ({what}) by user:{username} via interface: {r['moved']} moved, "
+                f"{r['failed']} failed")
+    dest = "the credential store" if direction == "to_store" else "config.json"
+    summary = (f"{r['moved']} credential(s) moved to {dest}; {r['failed']} failed. "
+               f"In use after the next jrSOCtriage restart.") if results else "Nothing to move."
+    return _no_store(jsonify({"ok": r["failed"] == 0, "results": results, "summary": summary,
+                              "old_version": r["old_version"], "new_version": r["new_version"]}))
+
+
+
+# Reveal (v1.2 keystore 2b): TOTP once, then reveals stay unlocked for 5
+# minutes in this session (Kevin agreed); every reveal is logged.
+_REVEAL_UNLOCK_S = 300
+
+
+@app.route("/api/credential/reveal", methods=["POST"])
+@require_auth
+def api_credential_reveal():
+    data, err = get_request_json_or_error()
+    if err:
+        return err
+    if not isinstance(data, dict):
+        return _no_store(jsonify({"ok": False, "error": "Bad request."}))
+    field = str(data.get("field") or "")[:100]
+    if not _field_label_ok(field):
+        return _no_store(jsonify({"ok": False, "error": "Unknown credential field."}))
+    now = time.time()
+    try:
+        unlocked = float(session.get("reveal_until", 0)) > now
+    except (TypeError, ValueError):
+        unlocked = False
+    if not unlocked:
+        totp = str(data.get("totp") or "").strip()
+        if not totp:
+            return _no_store(jsonify({"ok": False, "totp_required": True}))
+        gate = _totp_gate("credreveal", totp)
+        if gate:
+            return _no_store(jsonify({"ok": False, "totp_required": True, "error": gate}))
+        session["reveal_until"] = now + _REVEAL_UNLOCK_S
+    cfg = load_json(get_paths(CONFIG_PATH)["config"], {})
+    ep_err = _check_endpoint_field(cfg, field, data.get("endpoint_name"))
+    if ep_err:
+        return _no_store(jsonify({"ok": False, "error": ep_err}))
+    raw = _get_secret(cfg, field)
+    value, perr = _plain_value(raw)
+    if perr:
+        return _no_store(jsonify({"ok": False, "error": perr}))
+    if not value:
+        return _no_store(jsonify({"ok": False, "error": "Nothing stored for this field."}))
+    logger.info(f"Credential revealed: {field} by user:{session.get('username', '')} via interface "
+                f"({_secret_status(raw)})")
+    return _no_store(jsonify({"ok": True, "value": value, "status": _secret_status(raw),
+                              "unlocked_until": session.get("reveal_until")}))
+
+
+@app.route("/credential-reveal")
+@require_auth
+def credential_reveal_page():
+    field = request.args.get("field", "")[:100]
+    name = request.args.get("name", "")[:100]
+    if not _field_label_ok(field):
+        return _no_store(Response("Unknown credential field.", status=400, mimetype="text/plain"))
+    return _no_store(Response(render_template_string(CREDENTIAL_REVEAL_HTML, field=field, name=name)))
+
+
+_SECRETY_KEY_RE = re.compile(r"(pass(word|wd)?|secret|api_?key|token)$", re.I)
+
+
+def _plaintext_fields(cfg):
+    """(managed, other): labels of store-managed secret fields that hold
+    plaintext, and paths of other password/secret/key/token-named string
+    values in cfg that the store doesn't manage. Names only."""
+    managed = [label for _k, label, _b, raw in credstore.iter_secret_slots(cfg) if not credstore.ref_name(raw)]
+    known = set(_STATIC_SECRET_KEYS)
+    eps = credstore.get_path(cfg, ("llm", "endpoints"))
+    if isinstance(eps, list):
+        known |= {f"llm.endpoints[{i}].api_key" for i, ep in enumerate(eps) if _is_cloud_ep(ep)}
+    other = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                p = f"{path}.{k}" if path else str(k)
+                if isinstance(v, str) and v and _SECRETY_KEY_RE.search(str(k)) and p not in known:
+                    other.append(p)
+                else:
+                    walk(v, p)
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, f"{path}[{i}]")
+    walk(cfg, "")
+    return managed, other
+
+
+@app.route("/api/credential/plaintext-check", methods=["POST"])
+@require_auth
+def api_credential_plaintext_check():
+    """Kevin, 2026-12-20: a button that tests whether any plaintext
+    passwords remain. Reports field and file names only, never values, so
+    it needs no authenticator code."""
+    cfg_path = get_paths(CONFIG_PATH)["config"]
+    cfg = load_json(cfg_path, {})
+    if cfg.get("_error"):
+        return _no_store(jsonify({"ok": False, "error": "Could not read the saved config.json."}))
+    managed, other = _plaintext_fields(cfg)
+    # config.json copies in the install folder (backups, leftovers) keep
+    # every secret they held in plaintext.
+    backups = []
+    folder = os.path.dirname(os.path.abspath(cfg_path))
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        names = []
+    for fn in names:
+        full = os.path.join(folder, fn)
+        if full == os.path.abspath(cfg_path) or not fn.startswith("config.json") or not os.path.isfile(full):
+            continue
+        try:
+            with open(full) as f:
+                bcfg = json.load(f)
+        except (OSError, ValueError):
+            continue
+        n = len(_plaintext_fields(bcfg)[0]) if isinstance(bcfg, dict) else 0
+        if n:
+            backups.append({"file": fn, "count": n})
+    if managed or other or backups:
+        summary = (f"{len(managed)} credential(s) in plaintext in config.json"
+                   + (f", {len(other)} other plaintext value(s)" if other else "")
+                   + (f", {len(backups)} config.json backup(s) holding plaintext credentials - delete them "
+                      f"once you no longer need them" if backups else "") + ".")
+    else:
+        summary = "No plaintext credentials found: every stored credential is in the credential store."
+    logger.info(f"Plaintext credential check by user:{session.get('username', '')}: {len(managed)} in config.json, "
+                f"{len(other)} other, {len(backups)} backup file(s)")
+    return _no_store(jsonify({"ok": True, "plaintext": managed, "other": other, "backups": backups,
+                              "summary": summary}))
+
+
+@app.route("/api/credential/status")
+@require_auth
+def api_credential_status():
+    """The pipeline's startup credential report (credstore.write_status),
+    for the popup. Never contains a secret."""
+    st = credstore.read_status() or {}
+    return _no_store(jsonify({"time": st.get("time"), "problems": st.get("problems", []),
+                              "key_failures": st.get("key_failures", []), "resolved": st.get("resolved", 0)}))
 
 
 @app.route("/api/restart", methods=["POST"])
@@ -7291,6 +8332,238 @@ def _check_sensitive_file_permissions(config_path):
 # Entry point — parse args, print startup info, run Flask
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# v1.2 keystore stage 2c: credential commands for an SSH session.
+#
+#   interface.py --list-credentials
+#   interface.py --show-credential FIELD
+#   interface.py --set-credential FIELD
+#   interface.py --creds-to-store [FIELD]       (no FIELD = all)
+#   interface.py --creds-to-plaintext [FIELD]   (no FIELD = all)
+#
+# Root only (config.json and the store are root-only), and every command
+# first asks for an interface username, password and authenticator code -
+# the same check as the web login (Kevin, 2026-12-20: even the list is a lot
+# of information). Works while the interface service is stopped. Every command that
+# reads or changes a credential is written to the system log (journal) as
+# jrsoctriage-credential, with the SSH user and the host they came from;
+# the value never is. The lock file records the same origin, so a writer
+# that finds the store busy can see who holds it.
+# ---------------------------------------------------------------------------
+_CLI_IFACE_USER = None    # set by _cli_login for the audit lines and the lock holder
+
+
+def _cli_user():
+    ssh_user = os.environ.get("SUDO_USER") or getpass.getuser()
+    return f"{_CLI_IFACE_USER} (ssh {ssh_user})" if _CLI_IFACE_USER else ssh_user
+
+
+def _cli_ask(prompt):
+    """Prompt on stderr, read a line: stdout stays clean for the value
+    --show-credential prints, so $(...) captures only the key."""
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    return sys.stdin.readline().rstrip("\n")
+
+
+def _cli_login():
+    """Interface username + password + authenticator code (verify_login,
+    the web login's own check). Three tries. Returns the username or None."""
+    global _CLI_IFACE_USER
+    default = os.environ.get("SUDO_USER") or ""
+    for _ in range(3):
+        u = _cli_ask(f"  Interface username [{default}]: ").strip() or default
+        p = getpass.getpass("  Interface password: ")
+        t = _cli_ask("  Authenticator code: ").strip()
+        ok, _msg = verify_login(u, p, t)
+        if ok:
+            _CLI_IFACE_USER = u
+            return u
+        print("  Not accepted (wrong username, password or code; each code works once).", file=sys.stderr)
+    try:
+        import syslog
+        syslog.openlog("jrsoctriage-credential")
+        syslog.syslog(syslog.LOG_WARNING, f"Credential CLI login failed 3 times for {default or '?'} from "
+                                          f"{_cli_origin_host()}")
+        syslog.closelog()
+    except Exception:
+        pass
+    return None
+
+
+def _ssh_conn_from_parents():
+    """SSH_CONNECTION from the nearest parent process that has it. sudo drops
+    it from our own environment (and sudo-rs on Ubuntu 26.04 runs us in a
+    new pseudo-terminal, so `who -m` finds nothing), but the login shell
+    that ran sudo still has it, and root can read /proc/<pid>/environ."""
+    pid = os.getppid()
+    for _ in range(12):
+        if pid <= 1:
+            break
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                for item in f.read().split(b"\0"):
+                    if item.startswith((b"SSH_CONNECTION=", b"SSH_CLIENT=")):
+                        return item.split(b"=", 1)[1].decode("utf-8", "replace")
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return ""
+
+
+def _cli_origin_host():
+    """The host the SSH session came from, by name if reverse DNS knows it:
+    our own SSH_CONNECTION, else a parent's (sudo drops it), else `who -m`
+    (the login record for this terminal), else this host's own name."""
+    ip = ""
+    conn = (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT")
+            or _ssh_conn_from_parents())
+    if conn:
+        ip = conn.split()[0]
+    else:
+        try:
+            out = subprocess.run(["who", "-m"], capture_output=True, text=True, timeout=3).stdout
+            m = re.search(r"\(([^)]+)\)\s*$", out.strip())
+            ip = m.group(1) if m else ""
+        except (OSError, subprocess.SubprocessError):
+            ip = ""
+    if not ip:
+        return socket.gethostname() + " (local console)"
+    name = [None]
+
+    def _rdns():
+        try:
+            name[0] = socket.gethostbyaddr(ip)[0]
+        except (OSError, UnicodeError):
+            pass
+    t = threading.Thread(target=_rdns, daemon=True)
+    t.start()
+    t.join(2.0)               # never let a slow DNS server hang the command
+    return name[0] or ip
+
+
+def _cli_audit(msg):
+    line = f"{msg} by {_cli_user()} from {_cli_origin_host()} via SSH"
+    try:
+        import syslog
+        syslog.openlog("jrsoctriage-credential")
+        syslog.syslog(syslog.LOG_NOTICE, line)
+        syslog.closelog()
+    except Exception:
+        pass
+    logger.info("Credential CLI: " + line)
+
+
+def _cli_field(arg):
+    """(field, endpoint_name) for a field key or a cloud endpoint's name."""
+    cfg = load_json(get_paths(CONFIG_PATH)["config"], {})
+    if cfg.get("_error"):
+        raise _CredOpError("Could not read config.json: " + cfg["_error"])
+    eps = credstore.get_path(cfg, ("llm", "endpoints"))
+    eps = eps if isinstance(eps, list) else []
+    if arg in _STATIC_SECRET_KEYS:
+        return arg, None
+    m = _EP_FIELD_RE.fullmatch(arg)
+    if m:
+        i = int(m.group(1))
+        if i < len(eps) and isinstance(eps[i], dict):
+            return arg, eps[i].get("name", "")
+        raise _CredOpError(f"There is no endpoint at {arg}.")
+    hits = [i for i, ep in enumerate(eps) if _is_cloud_ep(ep) and ep.get("name") == arg]
+    if len(hits) == 1:
+        return f"llm.endpoints[{hits[0]}]", arg
+    if len(hits) > 1:
+        raise _CredOpError(f"More than one endpoint is named {arg} - use llm.endpoints[N] instead.")
+    raise _CredOpError(f"Unknown credential field {arg!r}. Run --list-credentials to see them.")
+
+
+def _cli_locked(op, fn, *a):
+    """Run a credential operation; if the store is busy, say who holds it
+    and wait (the SSH command waits; the interface gives up after 5 s)."""
+    holder = credstore.make_holder(_cli_origin_host(), _cli_user(), op)
+    try:
+        return fn(*a, holder, 0)
+    except credstore.StoreBusy as e:
+        print(f"  Credential store {e} - waiting...", file=sys.stderr)
+        return fn(*a, holder, None)
+
+
+def credential_cli(args):
+    if os.geteuid() != 0:
+        print("Run as root (sudo): config.json and the credential store are root-only.", file=sys.stderr)
+        return 1
+    try:
+        if _cli_login() is None:
+            return 1
+        if args.list_credentials:
+            cfg = load_json(get_paths(CONFIG_PATH)["config"], {})
+            view = _secrets_view(cfg)["_secrets"]
+            eps = credstore.get_path(cfg, ("llm", "endpoints")) or []
+            print(f"  {'FIELD':<40} {'STATUS':<20} STORE FILE")
+            for field, status in view.items():
+                raw = _get_secret(cfg, field)
+                label = field
+                m = _EP_FIELD_RE.fullmatch(field)
+                if m:
+                    label = f"{field} ({eps[int(m.group(1))].get('name', '')})"
+                print(f"  {label:<40} {status:<20} {credstore.ref_name(raw) or ''}")
+            return 0
+
+        if args.show_credential:
+            field, _name = _cli_field(args.show_credential)
+            cfg = load_json(get_paths(CONFIG_PATH)["config"], {})
+            raw = _get_secret(cfg, field)
+            value, err = _plain_value(raw)
+            if err:
+                raise _CredOpError(err)
+            if not value:
+                raise _CredOpError(f"Nothing stored for {field}.")
+            _cli_audit(f"Credential revealed: {field} ({_secret_status(raw)})")
+            print(value)
+            return 0
+
+        if args.set_credential:
+            field, name = _cli_field(args.set_credential)
+            v1 = getpass.getpass(f"  New value for {field}: ")
+            if not v1:
+                print("  Nothing entered - no change.", file=sys.stderr)
+                return 1
+            if getpass.getpass("  Again: ") != v1:
+                print("  The two entries don't match - no change.", file=sys.stderr)
+                return 1
+            if len(v1) > 4096:
+                raise _CredOpError("The value must be at most 4096 characters.")
+            if field.endswith("api_key") or field.startswith("llm.endpoints["):
+                v1 = v1.strip()
+            r = _cli_locked(f"credential entry ({field})", _cred_set, field, v1, name)
+            _cli_audit(f"Credential set for {field} ({r['where']})")
+            print(f"  {field}: {r['status']} ({r['where']}).")
+            print("  jrSOCtriage uses it after the next restart: sudo systemctl restart jrsoctriage")
+            return 0
+
+        direction = "to_store" if args.creds_to_store else "to_plaintext"
+        target = args.creds_to_store or args.creds_to_plaintext
+        field, name = (None, None) if target == "all" else _cli_field(target)
+        r = _cli_locked(f"credential move {direction} ({field or 'all'})", _cred_convert, field, direction, name)
+        for x in r["results"]:
+            mark = "OK  " if x["ok"] else "FAIL"
+            print(f"  {mark} {x['field']}  ->  {x.get('status') or x.get('error')}"
+                  + (f"  ({x['note']})" if x.get("note") else ""))
+        dest = "the credential store" if direction == "to_store" else "config.json (PLAINTEXT)"
+        print(f"\n  {r['moved']} credential(s) moved to {dest}; {r['failed']} failed.")
+        if r["moved"]:
+            print("  jrSOCtriage uses them after the next restart: sudo systemctl restart jrsoctriage")
+        _cli_audit(f"Credential move {direction} ({field or 'all'}): {r['moved']} moved, {r['failed']} failed")
+        return 0 if r["failed"] == 0 else 1
+    except _CredOpError as e:
+        print(f"  {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n  Cancelled - no change.", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="jrSOCtriage Web Interface")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -7310,6 +8583,21 @@ if __name__ == "__main__":
              "auth file. Requires existing auth file (run without this flag "
              "for first-run setup).",
     )
+    # v1.2 keystore stage 2c: credential commands for an SSH session (root).
+    # None of them starts the web server. FIELD is a field such as
+    # email.password or llm.endpoints[1], or a cloud endpoint's name.
+    parser.add_argument("--list-credentials", action="store_true",
+                        help="List the secret fields: where each is stored (plaintext / credential store), "
+                             "never the values.")
+    parser.add_argument("--show-credential", metavar="FIELD",
+                        help="Print one credential's value to this terminal (decrypted if stored).")
+    parser.add_argument("--set-credential", metavar="FIELD",
+                        help="Set one credential (hidden prompt). Replaced in the credential store if it "
+                             "lives there, otherwise saved to config.json.")
+    parser.add_argument("--creds-to-store", metavar="FIELD", nargs="?", const="all",
+                        help="Move one credential (or all, with no FIELD) into the credential store.")
+    parser.add_argument("--creds-to-plaintext", metavar="FIELD", nargs="?", const="all",
+                        help="Move one credential (or all, with no FIELD) back to config.json (plaintext).")
     args = parser.parse_args()
 
     CONFIG_PATH = args.config
@@ -7320,6 +8608,9 @@ if __name__ == "__main__":
         sys.exit(init_auth_cli())
     if args.add_user:
         sys.exit(add_user_cli())
+    if (args.list_credentials or args.show_credential or args.set_credential
+            or args.creds_to_store or args.creds_to_plaintext):
+        sys.exit(credential_cli(args))
 
     # Run first-time setup if no auth file exists
     auth_file = os.path.join(str(Path(CONFIG_PATH).parent), AUTH_FILENAME)

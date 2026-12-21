@@ -166,7 +166,7 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     from llm_caller import call_llm, parse_llm_response, should_email
     from gelf_shipper import ship_to_graylog
     from email_sender import send_email
-    from rules import evaluate_rule, record_rule_escalation
+    from rules import evaluate_rule, record_rule_escalation, lookup_rule_entry
 
     result = {
         "dedup_key":  None,
@@ -258,8 +258,10 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     # deduplicates.
     silence_seconds = config.get("processing", {}).get("dedup_silence_seconds", 240)
     if rules:
-        rule_id = enrichment.get("gl2_rule_id", "")
-        rule_entry = rules.get(str(rule_id))
+        # v1.2.1: rule_key ("86601:<sid>" for Suricata, else the rule ID);
+        # a signature's own entry wins, else the plain rule's.
+        rule_entry = lookup_rule_entry(
+            rules, enrichment.get("rule_key") or enrichment.get("gl2_rule_id", ""))
         if rule_entry and "dedup_silence_seconds" in rule_entry:
             try:
                 silence_seconds = int(rule_entry["dedup_silence_seconds"])
@@ -408,7 +410,7 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     try:
         baseline = calculate_baseline(
             thread_conn, config,
-            enrichment["gl2_rule_id"],
+            enrichment.get("rule_key") or enrichment["gl2_rule_id"],
             enrichment["canonical_hostname"],
             alert_ts=alert_time.timestamp() if alert_time else None,
         )
@@ -446,7 +448,7 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     _enter("rules")
     try:
         rule_decision = evaluate_rule(
-            enrichment.get("gl2_rule_id", ""),
+            enrichment.get("rule_key") or enrichment.get("gl2_rule_id", ""),
             enrichment,
             config,
             thread_conn,
@@ -682,7 +684,7 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
             with db_lock:
                 record_rule_escalation(
                     thread_conn,
-                    enrichment.get("gl2_rule_id", ""),
+                    enrichment.get("rule_key") or enrichment.get("gl2_rule_id", ""),
                     enrichment.get("canonical_hostname", "unknown"),
                     rules=rules,
                 )
@@ -805,6 +807,19 @@ def run(config_path="config.json"):
     logger.info(f"Min LLM level  : {min_level}")
     logger.info(f"LLM enabled    : {config.get('llm', {}).get('enabled', False)}")
     logger.info(f"Email enabled  : {config.get('email', {}).get('enabled', False)}")
+
+    # v1.2 keystore: report what ingest.load_config resolved from the
+    # credential store, and write the status file the interface turns into
+    # a popup (Kevin: fail loudly, interface popup). Startup only.
+    _cs = config.get("_credstore") or {"problems": [], "key_failures": [], "resolved": 0}
+    for _kf in _cs.get("key_failures", []):
+        logger.error(f"[{_kf}] DISABLED until restart: its API key could not be decrypted from the "
+                     f"credential store - calls go to the remaining endpoints")
+    try:
+        import credstore as _credstore_mod
+        _credstore_mod.write_status(_cs)
+    except Exception as _cs_err:
+        logger.warning(f"Could not write the credential status file for the interface: {_cs_err}")
 
     # Deployment identity — surfaced at startup so the operator can see which
     # org / security_domain this instance stamps on every GELF record

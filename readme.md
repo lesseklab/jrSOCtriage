@@ -644,13 +644,13 @@ The gemma4:26b figures below are from the earlier reference deployment.
 
 - Enterprise SIEM features: role-based access, distributed log management, compliance reporting, formal SLA support contracts. jrSOCtriage's throughput handles enterprise-scale alert volumes (load-tested well beyond hundreds of thousands of alerts/day) — what it lacks is the operational and organizational tooling enterprises expect from a SIEM platform.
 - Adaptive burst capacity (queue-depth-aware cloud activation) — planned roadmap feature
-- Hardware token / keyring-based credential storage (current model is plaintext config.json, root-owned, mode 600)
+- Hardware-token credential storage (keys can be stored encrypted with the systemd host key; see `running_instructions.txt` → Credential store)
 
 ---
 
 ## Known limitations
 
-- **Credentials are plaintext** in `config.json`. Restrict file permissions accordingly. See `running_instructions.txt` → SECURITY: FILE PROTECTION.
+- **Credentials are plaintext in `config.json` until you move them to the credential store** (1.2.1): keys and passwords can be stored encrypted (systemd credentials) instead of in config.json, and they are no longer sent to the Config page. The store does not protect against root on the host. See `running_instructions.txt` → SECURITY: FILE PROTECTION and Credential store.
 - **Failover is per-call**, not queue-depth-aware. If your local LLM is keeping up but slow, alerts queue serially rather than dispatching to cloud.
 - **No native horizontal scaling.** Single-node design.
 - **Designed for labs and businesses up to medium-sized.** In testing the pipeline handled substantially higher volumes than that; how much higher hasn't been mapped, since the goal was to establish what works rather than find the breaking point. Will operate beyond the designed scope but was not designed for it.
@@ -685,7 +685,7 @@ The gemma4:26b figures below are from the earlier reference deployment.
 
 ### Network sensors
 - Zeek 8.0.5 (current and rotated archive logs, two-path configuration). Older Zeek versions are likely fine — the integration uses standard log fields (conn.log, dns.log, ntlm.log) that have been stable for years. Newer versions have not been tested.
-- Suricata: tested with whatever ships in the Ubuntu 26.04 LTS repository. Specific version not recorded. Older Suricata versions are likely fine — the integration uses Wazuh's normalized rule output, not Suricata's native eve.json, so Suricata version drift is buffered by Wazuh.
+- Suricata: tested with whatever ships in the Ubuntu 26.04 LTS repository. Specific version not recorded. Older Suricata versions are likely fine — the integration reads Suricata alerts as Wazuh forwards them, not Suricata's native eve.json, so Suricata version drift is buffered by Wazuh. Wazuh does not map Suricata's severity to its rule levels (every Suricata alert is level 3); jrSOCtriage does, per signature, since 1.2.1.
 - ntopng: tested with both 5.2.250226 Community build (older) and whatever ships in Ubuntu 26.04 LTS (newer). Specific newer version not recorded. The integration uses the Lua REST v2 API (`/lua/rest/v2/get/host/data.lua` and related endpoints). Very old ntopng versions that lack the v2 REST API will not work; v2-capable versions in either direction should work.
 
 ### LLM hardware
@@ -708,7 +708,6 @@ The gemma4:26b figures below are from the earlier reference deployment.
 - Loads materially above 2,400 LLM-triaged alerts/day on local-LLM-only deployments (single-3090 capacity has not been pushed beyond this since the dedup window change; earlier 4,000/day single-3090 escalate-everything operation pre-dedup-change is consistent with this hardware handling 2-4× the current rate, but has not been re-validated at higher rates with current code)
 - Cloud-primary mode at scales above the home-lab volume (estimates exist but no load testing has been performed)
 - Adaptive cloud burst capacity (planned roadmap feature)
-- Hardware-token or keyring-based credential storage
 
 ---
 

@@ -2052,6 +2052,95 @@ def enrich_alert(alert, config, hosts_data, roles_data=None):
                              host_record, roles_data=roles_data)
 
 
+def _suricata_signature_id(alert):
+    """
+    v1.2.1: the Suricata signature ID (data.alert.signature_id) as a string
+    of digits, or None when the alert has none (every non-Suricata alert,
+    and Suricata events that are not alerts). Wazuh ships it as a string
+    ("2027766"); an int is accepted too. Anything else — a dict, a list,
+    text — is ignored, so a malformed value can't put arbitrary text into
+    the dedup key. Pure function.
+    """
+    data = alert.get("data") if isinstance(alert, dict) else None
+    sig = data.get("alert") if isinstance(data, dict) else None
+    sid = sig.get("signature_id") if isinstance(sig, dict) else None
+    if isinstance(sid, bool):
+        return None
+    if isinstance(sid, int):
+        return str(sid) if sid >= 0 else None
+    if isinstance(sid, str):
+        sid = sid.strip()
+        return sid if (sid.isascii() and sid.isdigit()) else None
+    return None
+
+
+def _suricata_severity(alert):
+    """
+    v1.2.1: Suricata's own severity (data.alert.severity) as an int, or None.
+    Wazuh gives every Suricata alert the same rule level (86601, level 3), so
+    this is the only measure of how serious a signature is. Suricata uses
+    1 = high, 2 = medium, 3 = low (rulesets can go higher). Wazuh ships it as
+    a string ("3"); an int is accepted too. Anything else is ignored. Pure.
+    """
+    data = alert.get("data") if isinstance(alert, dict) else None
+    sig = data.get("alert") if isinstance(data, dict) else None
+    sev = sig.get("severity") if isinstance(sig, dict) else None
+    if isinstance(sev, bool):
+        return None
+    if isinstance(sev, int):
+        return sev if 0 < sev < 256 else None
+    if isinstance(sev, str):
+        sev = sev.strip()
+        if sev.isascii() and sev.isdigit() and 0 < int(sev) < 256:
+            return int(sev)
+    return None
+
+
+def _suricata_signature(alert):
+    """
+    v1.2.1: Suricata signature text (data.alert.signature), trimmed and
+    capped at 512 characters, or None. Shipped to Graylog as a field. Pure.
+    """
+    data = alert.get("data") if isinstance(alert, dict) else None
+    sig = data.get("alert") if isinstance(data, dict) else None
+    text = sig.get("signature") if isinstance(sig, dict) else None
+    if isinstance(text, str):
+        text = text.strip()
+        return text[:512] if text else None
+    return None
+
+
+# v1.2.1: level normalization (Kevin decided 2026-12-20).
+# A source whose native severity doesn't fit Wazuh's rule level gets its
+# severity mapped onto the Wazuh level scale, and the mapped value REPLACES
+# rule.level on the alert. Everything downstream that already reads
+# rule.level then uses it with no change: the min_rule_level filter, the
+# high-severity LLM timeout, rule conditions, the prompt, GELF
+# (wazuh_rule_level / gl2_rule_level) and the database. The source's own
+# severity stays in its own field (e.g. suricata_severity) so the mapping
+# can be traced. Future alert sources (Falcon, Defender) reuse this: add a
+# table, call _normalized_level.
+#
+# Suricata: Wazuh files every Suricata alert as rule 86601 level 3, so
+# severity is the only measure of how serious a signature is. Severity
+# comes from the signature's classtype, not its "ET INFO"/"ET MALWARE"
+# prefix: some ET INFO signatures are severity 1. Severities not in the
+# table (4 and up) keep Wazuh's level.
+_LEVEL_TABLES = {
+    "suricata": {1: 12, 2: 8, 3: 5},
+}
+
+
+def _normalized_level(source, native_severity):
+    """Mapped Wazuh-scale level for a source's native severity, or None if
+    the table has no entry (caller keeps the existing level). Pure: reads
+    a module constant that is never mutated, so no lock is needed."""
+    table = _LEVEL_TABLES.get(source)
+    if table is None or native_severity is None:
+        return None
+    return table.get(native_severity)
+
+
 def enrich_pre_dedup(alert, config, hosts_data):
     """
     The part of enrichment dedup needs, and nothing else. Runs on EVERY
@@ -2097,8 +2186,33 @@ def enrich_pre_dedup(alert, config, hosts_data):
     enrichment["canonical_hostname"] = canonical_hostname
 
     # --- Dedup key: rule.id + canonical_hostname ---
+    # v1.2.1: Wazuh files every Suricata alert under one rule (86601)
+    # whatever the signature, so a benign signature's window used to hold
+    # back a different, serious signature on the same host. When the alert
+    # carries a Suricata signature ID, it becomes part of the key
+    # ("86601:2027766|host"), giving each signature its own window. Other
+    # alerts keep "rule|host". Pure per-alert read: no shared state, no lock.
     rule_id = safe_get(alert, "rule", "id", default="unknown")
-    enrichment["dedup_key"] = f"{rule_id}|{canonical_hostname}"
+    sid = _suricata_signature_id(alert)
+    enrichment["suricata_signature_id"] = sid
+    # Severity and text ride along with the ID. Severity is also mapped onto
+    # rule.level just below; the raw severity stays available to rules.json
+    # conditions and Graylog.
+    enrichment["suricata_severity"] = _suricata_severity(alert) if sid is not None else None
+    enrichment["suricata_signature"] = _suricata_signature(alert) if sid is not None else None
+    # Normalize the level (see _LEVEL_TABLES). Runs before main.py reads
+    # rule.level, so every later stage sees the mapped level. The alert dict
+    # belongs to this worker alone, so writing to it needs no lock.
+    _mapped = _normalized_level("suricata", enrichment["suricata_severity"])
+    if _mapped is not None and isinstance(alert.get("rule"), dict):
+        alert["rule"]["level"] = _mapped
+    # rule_key: the rule as the rules engine sees it — "86601:2027766" for a
+    # Suricata alert, the plain rule ID otherwise. Used for the dedup key,
+    # the per-rule rate limit, first-seen, and the rules.json lookup (with
+    # a fallback to the plain rule ID). gl2_rule_id stays the plain ID.
+    rule_key = f"{rule_id}:{sid}" if sid is not None else str(rule_id)
+    enrichment["rule_key"] = rule_key
+    enrichment["dedup_key"] = f"{rule_key}|{canonical_hostname}"
 
     # Read by main.py before dedup (per-rule silence override). Set again,
     # to the same value, with the other flat fields in enrich_post_dedup.

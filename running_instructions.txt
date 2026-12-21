@@ -171,10 +171,10 @@ you rely on them to reduce what reaches your Wazuh archive or other
 consumers.
 
 Suricata alerts: Wazuh files every Suricata alert under one rule
-(86601) whatever the signature, so dedup — keyed by rule and host —
-treats different signatures on the same host as repeats of each
-other. See "SURICATA SIGNATURES SHARE ONE WAZUH RULE" under
-RULES.JSON for the workaround.
+(86601) whatever the signature. jrSOCtriage keys Suricata alerts by
+signature instead, so each signature on a host has its own dedup
+window. See "SURICATA ALERTS: ONE RULE PER SIGNATURE" under
+RULES.JSON.
 
 
 jrSOCtriage is designed to be shaped by expanding and refining
@@ -1041,8 +1041,6 @@ Not measured at any scale:
   - Burst mode (1.2) in a real alert storm on a local-primary
     deployment — it has run in production on small queue backups and
     in the 1000x load tests, but not through a natural storm
-  - Hardware-token or keyring-based credential storage (planned
-    for v1.2 — see roadmap.md)
 
 (Raw alert volume itself has been load-tested well into the
 millions per day — see the WORKED EXAMPLE earlier in this
@@ -1078,8 +1076,8 @@ have direct fixes available today:
     what a single install targets" indicator.
 
 The roadmap addresses the remaining architectural constraints
-directly (burst mode shipped in 1.2.0; keyring credentials later in
-1.2; config migration with tenant abstraction in v1.3; cold-history
+directly (burst mode shipped in 1.2.0, the credential store in
+1.2.1; config migration with tenant abstraction in v1.3; cold-history
 PostgreSQL at v2.0).
 But for the two most common symptoms — lock timeouts and endpoint
 backups — you do not need to wait for a future version; the fixes
@@ -1710,31 +1708,28 @@ follow the lockdown procedure below.
 Two threat categories
 ------------------------------------------------------------
 
-CONFIDENTIALITY: config.json holds plaintext credentials.
-Reading it gives an attacker:
+CONFIDENTIALITY: config.json can hold credentials. Unless they
+are moved to the credential store, reading it gives an attacker:
   - LLM API keys (Anthropic, OpenAI, Gemini)
   - ntopng web username and password
   - Graylog API username and password
   - SMTP username and password (for email notifications)
   - AbuseIPDB API key
-  - GreyNoise, VirusTotal, and AlienVault OTX API keys (v1.1
-    threat-intelligence sources)
-There is no keyring integration, no environment-variable
-indirection, and no encryption at rest in 1.2 (keyring storage
-is planned for a later 1.2.x release). This is
-appropriate for a host with only trusted OS users. It is NOT
-appropriate for shared hosts where untrusted local users have
-accounts.
+  - GreyNoise, VirusTotal, and AlienVault OTX API keys
+  - Wazuh API password (used by the agent import)
 
-v1.2 will add keyring-based credential storage with a one-shot
-migration from existing config.json. This is the largest single
-security concern in this release and closing it is a v1.2
-priority — see roadmap.md for the full v1.2 feature list. Until
-v1.2 ships,
-operators in environments where filesystem credentials are a
-real concern should use file-system permissions (mode 600,
-ownership locked to the service account) and consider running
-the pipeline on a host where only the operator has shell access.
+Since 1.2.1 each of these can be moved to the credential store,
+where it is encrypted at rest and config.json holds only a
+reference to it. See "Credential store" below. Usernames stay in
+config.json.
+
+What the store protects against, honestly stated: copies of the
+configuration leaking — config.json or the install folder in a
+backup, a support bundle or an accidental commit, or another
+account reading the file. It does not protect against root on
+the host: root can read the host key and decrypt every stored
+credential, and the running pipeline holds the decrypted keys in
+memory. Keep the host itself trusted.
 
 INTEGRITY: hosts.json, rules.json, and the anonymization files
 (users.json, domain.json, ip_aliases.json, anonymization.json)
@@ -1812,6 +1807,19 @@ contains plaintext credentials. Treat the archive with the same
 care as config.json itself: root-owned, restricted permissions,
 encrypted at rest if shipped off-host.
 
+With credentials in the credential store, a backup of the install
+folder holds only references, not the keys. The store
+(/var/lib/jrsoctriage/credstore) and the host key that decrypts it
+(/var/lib/systemd/credential.secret) are outside the install
+folder. A backup that holds both — an image of the whole VM or
+disk — can decrypt every stored credential: protect it like the
+keys themselves.
+
+Copies of config.json made while a credential was in plaintext
+still hold it in plaintext. Check for plaintext credentials (Config
+tab) lists those copies in the install folder; delete them once
+you no longer need them.
+
 If you sync the install directory between hosts (rsync, NFS,
 git, etc.), be aware that the destination MAY change file
 ownership and permissions. After any sync, verify with:
@@ -1826,22 +1834,146 @@ sync as a process that preserves ownership.
 Credential rotation
 ------------------------------------------------------------
 
-  - LLM API keys: revoke at the vendor (Anthropic, OpenAI, etc),
-    update config.json, restart the pipeline.
-  - ntopng / Graylog passwords: change at the source, update
-    config.json, restart the pipeline.
-  - SMTP password: change at your provider, update config.json,
-    restart the pipeline.
+  - LLM API keys, ntopng / Graylog / Wazuh API passwords,
+    enrichment API keys, SMTP password: change or revoke at the
+    source, then use Enter… next to the field on the Config tab
+    (or --set-credential over SSH; see "Credential store" below). A
+    credential in the store is replaced in the store; one in
+    config.json is replaced there. Restart the pipeline: it reads
+    credentials at start-up.
   - Web interface user password / TOTP: see the USERS (web
     interface logins) section in interface_guide.txt.
 
-v1.2 adds keyring-based credential storage with a one-shot
-migration from existing config.json — see roadmap.md for the
-full v1.2 feature list. Until then, plaintext in mode-600
-root-owned files is the security model. If your threat model
-requires keyring-grade credential isolation today, wait for v1.2
-or do not deploy in environments where filesystem credentials are
-a concern.
+Keys and passwords are never written to the jrSOCtriage logs.
+
+------------------------------------------------------------
+Credential store
+------------------------------------------------------------
+
+Every key and password can live in one of two places:
+
+  - config.json, in plaintext (the default for a new value, so
+    you can test it first), or
+  - the credential store: /var/lib/jrsoctriage/credstore, one
+    encrypted file per credential, root-only. config.json then
+    holds a reference in place of the value, for example
+    {"credstore": "OpenAI-3f9a"}.
+
+Encryption is systemd's own (systemd-creds, using the host key
+/var/lib/systemd/credential.secret). It needs systemd 250 or
+newer — check with: systemctl --version. On an older system keep
+the credentials in config.json; everything else works.
+
+ON THE CONFIG TAB
+
+  - The page never holds a key or password. Each field shows
+    where it is stored: "stored (encrypted)", "stored
+    (plaintext)" or "not set".
+  - Enter… sets a value in a separate window that sends it
+    straight to the server. A stored credential is replaced in
+    the store; otherwise the value is saved to config.json. For a
+    new endpoint card, Save Config first, then Enter key….
+  - Reveal… shows a value in a separate window with Show and
+    Copy. It hides and closes after 30 seconds.
+  - Move to store / Move to config.json moves one credential;
+    Move all to credential store / Move all back to config.json
+    move all of them. Moving to the store encrypts the value,
+    decrypts it again and checks it before config.json changes.
+    Moving back writes config.json first and deletes the store
+    file after. A failure leaves that credential where it was.
+  - Check for plaintext credentials lists what is still in
+    plaintext, including copies of config.json in the install
+    folder (old backups) that hold plaintext credentials. It
+    shows names only.
+  - Enter, Reveal and the moves ask for your authenticator code.
+    After one Reveal, more reveals within 5 minutes don't ask
+    again.
+  - Removing an endpoint card deletes its stored key when you
+    save.
+
+A change is in use after the next pipeline restart:
+
+  sudo systemctl restart jrsoctriage
+
+AT START-UP
+
+The pipeline decrypts the stored credentials once, at start-up,
+and only for features that are switched on. The journal shows:
+
+  Credential store: 6 credential(s) decrypted
+
+A credential that can't be decrypted never stops the pipeline:
+
+  - an LLM endpoint with that key is switched off until the next
+    restart, and every LLM call's log line says so:
+      Sending prompt (... chars) to LLM (strategy=fallback)
+        — key failure: <endpoint> disabled
+  - any other feature runs without it, as it would with no key.
+
+The web interface lists the problem when you log in. Fix the
+credential (Enter…, or move it back to config.json) and restart.
+
+FROM AN SSH SESSION
+
+The same operations, for use on the server itself or when the web
+interface won't start. Run them as root with the interface's
+Python — the one on the ExecStart line of
+jrsoctriage-interface.service:
+
+  sudo /path/to/jrsoctriage/venv/bin/python3 \
+      /path/to/jrsoctriage/interface.py --list-credentials
+
+Each command first asks for an interface username, password and
+authenticator code (three tries).
+
+  --list-credentials          where each credential is stored
+                              (never the values)
+  --show-credential FIELD     print one value (only the value goes
+                              to standard output, so
+                              KEY=$(... --show-credential FIELD)
+                              captures just the key)
+  --set-credential FIELD      set a value (hidden prompt, asked
+                              twice); replaced in the store if it
+                              is stored there
+  --creds-to-store [FIELD]    move one credential, or all with no
+                              FIELD, into the store
+  --creds-to-plaintext [FIELD]  move one, or all, back to
+                              config.json
+
+FIELD is a field name from --list-credentials (for example
+email.password or llm.endpoints[1]) or a cloud endpoint's name.
+
+Every command that reads or changes a credential is logged to the
+journal, with the interface user, the SSH user and the host they
+connected from — never the value:
+
+  journalctl -t jrsoctriage-credential
+
+Changes made in the web interface are logged in the interface's
+journal (journalctl -u jrsoctriage-interface).
+
+Only one change runs at a time. If another change is in progress,
+a command says who is making it and waits; the web interface
+says so and asks you to try again.
+
+MOVING TO ANOTHER HOST
+
+  - Moving the whole VM (disk image, clone, or a whole-VM backup
+    restored on another hypervisor): the host key is inside the
+    VM and moves with it. The stored credentials keep working.
+  - Restoring only jrSOCtriage onto a new VM or host: the new host
+    has its own host key and can't decrypt the old store files.
+    BEFORE the move, use Move all back to config.json (or
+    --creds-to-plaintext). After the move, move them to the store
+    again on the new host.
+
+IF THE HOST KEY IS LOST
+
+If /var/lib/systemd/credential.secret is lost or replaced (a
+partial restore, a rebuilt disk), every stored credential is
+unrecoverable. jrSOCtriage still starts and lists them as
+problems. Generate new keys or passwords at each provider and
+set them with Enter… (or --set-credential).
 
 
 ============================================================
@@ -3787,7 +3919,9 @@ the window may be too wide:
   - You're seeing rule_id collisions in dedup state (rare but
     possible if rule IDs are reused across event types). Verify
     the dedup key is (rule_id, canonical_hostname) and that's
-    actually disambiguating in your environment.
+    actually disambiguating in your environment. (For Suricata the
+    rule part is the Wazuh rule 86601, a colon, then the signature
+    ID - see SURICATA ALERTS: ONE RULE PER SIGNATURE.)
 
 Most operators tune dedup once, validate the ratio, and don't
 revisit. The default 240 has held up across approximately one
@@ -7253,48 +7387,41 @@ hostname. Hosts not listed in host_notes get no host-specific line
 (the global note still applies).
 
 
-SURICATA SIGNATURES SHARE ONE WAZUH RULE
-----------------------------------------
+SURICATA ALERTS: ONE RULE PER SIGNATURE
+---------------------------------------
 
-Wazuh files every Suricata alert under one rule, 86601, whatever the
-signature. Three things in jrSOCtriage key on the Wazuh rule ID, so
-all three treat different Suricata signatures as one rule:
+Wazuh files every Suricata alert under one rule, 86601, at level 3,
+whatever the signature. Since 1.2.1, jrSOCtriage treats each
+signature as its own rule:
 
-  - Deduplication. The dedup key is rule ID + host, so every Suricata
-    signature on a host shares one window. The first Suricata alert
-    on a host is triaged, and a different signature on the same host
-    inside the window is counted as a repeat and not triaged — a
-    benign signature can open a window that holds back a serious one
-    a minute later.
-  - Rule notes. A rules.json note for 86601 applies to every
-    signature; it can't target one.
-  - Graylog grouping. wazuh_rule_id groups every signature as one
-    row; the signature is only in the message text.
+  - Deduplication, rate limits, first-seen and the frequency
+    baseline are per signature, so a noisy signature can't hold
+    back or hide a different one on the same host.
+  - Suricata's own severity sets the level: severity 1 -> 12,
+    2 -> 8, 3 -> 5; 4 and up keep Wazuh's 3. min_rule_level and the
+    longer timeout for level 10+ use the mapped level. Severity
+    comes from the signature's class type, not its name — some
+    "ET INFO" signatures are severity 1.
 
-The same applies to other Wazuh catch-all rules, but Suricata is
-where severity varies most under one ID.
+To write a rule for one signature, use the Wazuh rule 86601, a
+colon, then the signature ID as the rule ID — for example
+86601:2027766. Find the signature ID in Graylog as
+suricata_signature_id. A signature without its own rule uses the
+86601 rule, if there is one. Every rule field works per signature.
+Restart the pipeline after editing rules.json.
 
-Workaround (no jrSOCtriage change): give the signatures that matter
-their own Wazuh rule ID with a child rule in the Wazuh manager's
-local_rules.xml. That fixes dedup, rule notes and grouping for that
-signature at once. Example — UNTESTED as written here; check the
-field path against one of your own Suricata alerts and test on your
-manager before relying on it:
+Example — a noisy, normal signature, triaged once an hour per host:
 
-  <group name="suricata,local,">
-    <!-- one rule per signature; use an unused id from 100000-120000 -->
-    <rule id="100200" level="3">
-      <if_sid>86601</if_sid>
-      <field name="alert.signature_id">^2006380$</field>
-      <description>Suricata: $(alert.signature)</description>
-    </rule>
-  </group>
+  {
+    "rule_id": "86601:2027766",
+    "dedup_silence_seconds": 3600,
+    "max_escalations_per_hour": 2,
+    "rate_limit_scope": "host",
+    "note": "Windows Update peer-to-peer. Check whether the traffic goes outside the local network; on the local network it is normal."
+  }
 
-The signature ID comes from the alert's data.alert.signature_id
-(2006380 is only an example). Restart the Wazuh manager after
-editing. jrSOCtriage then sees rule 100200 for that signature: its
-own dedup window, its own rule note, its own row in Graylog.
-
+suricata_severity and suricata_signature can also be used in rule
+conditions. See graylog_searches.txt for Suricata searches.
 
 WHERE NOTES LIVE
 ----------------

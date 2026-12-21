@@ -100,6 +100,17 @@ rule_id (required)
   The Wazuh rule ID as a string.
   Example: "rule_id": "550"
 
+  Suricata (1.2.1): Wazuh files every Suricata alert under rule
+  86601. To write a rule for one Suricata signature, use the Wazuh
+  rule 86601, a colon, then the signature ID:
+  Example: "rule_id": "86601:2027766"
+  Find the signature ID in Graylog as suricata_signature_id. The
+  entry applies to that signature only; a signature without its
+  own entry uses the "86601" entry, if there is one. Every field
+  below works per signature, and the rate limit counts that
+  signature alone. See running_instructions.txt → SURICATA ALERTS:
+  ONE RULE PER SIGNATURE. Restart the pipeline after editing.
+
 comment (recommended)
   Human-readable explanation of why this rule entry exists.
   Not used by the pipeline — for your own documentation.
@@ -315,6 +326,7 @@ rate_limit_scope (optional, default: "host")
     Use when you want a global cap regardless of which host fires.
 
   Example: global cap of 5 Suricata applayer alerts per hour
+  (rule_id "86601:<signature ID>" for that signature)
   "max_escalations_per_hour": 5,
   "rate_limit_scope": "rule"
 
@@ -355,7 +367,14 @@ AVAILABLE FIELDS:
   internal_ips          List of internal IPs in this alert
   canonical_hostname    Resolved hostname of the alert host
   gl2_rule_id           Wazuh rule ID (string)
-  gl2_rule_level        Wazuh rule level (integer)
+  gl2_rule_level        Wazuh rule level (integer). For Suricata,
+                        the level mapped from Suricata's severity
+                        (1 -> 12, 2 -> 8, 3 -> 5)
+  suricata_signature_id Suricata signature ID (string of digits;
+                        Suricata alerts only)
+  suricata_signature    Suricata signature text (Suricata only)
+  suricata_severity     Suricata's own severity (integer): 1 = high,
+                        2 = medium, 3 = low (Suricata only)
   gl2_abuse_score       AbuseIPDB score (integer) or "N/A"
   agent_name            Raw Wazuh agent name
   network               Network segment name of the agent's host

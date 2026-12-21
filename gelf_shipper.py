@@ -114,6 +114,13 @@ def build_gelf_message(alert, enrichment, baseline, llm_result=None,
         ),
         "_agent_host_desc":    enrichment.get("agent_host", "unknown"),
         "_dedup_key":          enrichment.get("dedup_key", "unknown"),
+        # v1.2.1: Suricata signature ID (data.alert.signature_id). Every
+        # Suricata alert shares Wazuh rule 86601, so this is the field to
+        # group and search by signature. Absent (dropped as None) on
+        # non-Suricata alerts.
+        "_suricata_signature_id": enrichment.get("suricata_signature_id"),
+        "_suricata_signature":    enrichment.get("suricata_signature"),
+        "_suricata_severity":     enrichment.get("suricata_severity"),
 
         # Deployment identity (operator-set config constants, not computed
         # enrichment — jrsoc_ bucket). Same value on every record this instance

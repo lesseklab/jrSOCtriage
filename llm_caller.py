@@ -1138,7 +1138,15 @@ def call_llm(prompt, config, raw_config=None, rule_level=None, route=None, info=
         )
 
     strategy = llm_cfg.get("strategy", "fallback").lower()
-    logger.info(f"Sending prompt ({len(prompt)} chars) to LLM (strategy={strategy})")
+    # v1.2 keystore (Kevin, 2026-12-20): an endpoint whose stored key would
+    # not decrypt at startup is disabled until restart; say so before every
+    # call. On the existing line - not a new log call, which would add a
+    # handler-lock entrance per alert (GIL convoy rule). Read-only lookup in
+    # the config ingest.load_config built at startup; no lock.
+    _kf = ((raw_config.get("_credstore") or {}).get("key_failures")
+           if isinstance(raw_config, dict) else None)
+    _kf_note = f" \u2014 key failure: {', '.join(_kf)} disabled" if _kf else ""
+    logger.info(f"Sending prompt ({len(prompt)} chars) to LLM (strategy={strategy}){_kf_note}")
 
     is_burst = (route == "burst")
     if is_burst:

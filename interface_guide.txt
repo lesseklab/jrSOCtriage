@@ -54,10 +54,14 @@ FILE PROTECTION
 ------------------------------------------------------------
 
 Credentials you enter through the interface (LLM API keys, ntopng
-password, Graylog auth, SMTP password, AbuseIPDB key) are written
-to config.json as plaintext. The interface does not encrypt
-secrets — the config file is the source of truth, and the file
-on disk holds whatever you typed in cleartext.
+password, Graylog auth, SMTP password, Wazuh API password, and the
+enrichment API keys) are saved to config.json in plaintext, unless
+you move them to the credential store, where they are encrypted.
+Keys and passwords are never sent to the Config page: each field
+shows only where it is stored. Entering or revealing one uses a
+separate, non-caching window protected by authenticator
+verification. See Credentials under Data Sources and LLM
+Endpoints below, and running_instructions.txt → Credential store.
 
 The interface also writes operational state files (hosts.json,
 roles.json, rules.json, anonymization aliases) that don't contain
@@ -80,13 +84,12 @@ with read access can generate valid codes), so interface_auth.json
 must also be mode 600. The save_auth function enforces this on
 every write.
 
-If your threat model requires keyring integration, hardware
-tokens, or environment-variable-based credential lookup, those
-features are not implemented in this release. The security
-model is "plaintext credentials in root-owned, mode-600 files
-on a host you trust." See running_instructions.txt → SECURITY:
-FILE PROTECTION for the complete list of files to lock down
-and the integrity-threat rationale.
+The credential store protects keys against copies of the
+configuration leaking (backups, support bundles, other accounts
+reading the file). It does not protect against root on the host.
+See running_instructions.txt → SECURITY: FILE PROTECTION for the
+complete list of files to lock down and the integrity-threat
+rationale.
 
 
 ============================================================
@@ -131,6 +134,24 @@ SOURCE & ENRICH sub-tab (top to bottom):
                         but a different port (default 12201).
                       - ntopng: endpoint, interface ID (ifid),
                         and auth for L7 active flow enrichment.
+
+                    Credentials: every key and password field is
+                    read-only and shows where it is stored: "stored
+                    (encrypted)", "stored (plaintext)" or "not set".
+                    Next to each:
+                      - Enter… — set or change it in a separate
+                        window. New values are saved in plaintext; a
+                        stored one is replaced in the store.
+                      - Reveal… — show it in a separate window
+                        (Show, Copy; closes after 30 seconds).
+                      - Move to store / Move to config.json.
+                    The Credential Store block (above Graylog in
+                    Data Sources, and above the endpoint cards in
+                    LLM Endpoints) has Move all to credential store,
+                    Move all back to config.json and Check for
+                    plaintext credentials. Enter, Reveal and the
+                    moves ask for your authenticator code. A change
+                    is in use after the next pipeline restart.
 
   Enrichment      - External data sources that add context to
                     alerts before the LLM sees them. All safe to
@@ -339,6 +360,24 @@ PROCESSING, LLM & ETC. sub-tab (top to bottom):
                     fails). The strategy chooses which endpoint a call
                     tries first; it does not make calls wait for each
                     other.
+
+                    Credentials: every key and password field is
+                    read-only and shows where it is stored: "stored
+                    (encrypted)", "stored (plaintext)" or "not set".
+                    On each cloud endpoint card:
+                      - Enter key… — set or change it in a separate
+                        window. New values are saved in plaintext; a
+                        stored one is replaced in the store.
+                      - Reveal key… — show it in a separate window
+                        (Show, Copy; closes after 30 seconds).
+                      - Move to store / Move to config.json.
+                    The Credential Store block (above Graylog in
+                    Data Sources, and above the endpoint cards in
+                    LLM Endpoints) has Move all to credential store,
+                    Move all back to config.json and Check for
+                    plaintext credentials. Enter, Reveal and the
+                    moves ask for your authenticator code. A change
+                    is in use after the next pipeline restart.
 
                     Per endpoint card:
                       Max Concurrent - the most calls to this endpoint
@@ -820,7 +859,11 @@ Per-rule escalation and rate limiting. Edits rules.json.
 
 Each rule entry has:
 
-  Rule ID           - Wazuh rule number.
+  Rule ID           - Wazuh rule number. For one Suricata
+                      signature: the Wazuh rule 86601, a colon,
+                      then the signature ID, e.g. 86601:2027766
+                      (shown under the field). A signature with no
+                      rule of its own uses the 86601 rule.
   Never Escalate    - Hard suppress. Alert is never sent to LLM.
                       Use sparingly - this creates a blind spot.
   Dedup Silence     - How long duplicate rule+host alerts are

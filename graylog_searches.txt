@@ -276,8 +276,43 @@ Windows security alerts:
 Authentication alerts:
   wazuh_groups:authentication_success OR wazuh_groups:authentication_failed
 
-High severity alerts (level 10+):
-  level:>9
+High severity alerts (rule level 10+):
+  wazuh_rule_level:>9
+  (Not "level": that GELF field holds syslog severity 0-7, where lower
+  means more severe.)
+
+============================================================
+SURICATA SEARCHES (v1.2.1)
+============================================================
+
+Suricata alerts carry three fields of their own:
+  suricata_signature_id   the signature ID (e.g. 2027766)
+  suricata_signature      the signature text
+  suricata_severity       Suricata's severity: 1 = high, 2 = medium,
+                          3 = low
+
+For Suricata alerts, wazuh_rule_level holds the level jrSOCtriage
+mapped from the severity (1 -> 12, 2 -> 8, 3 -> 5), not Wazuh's 3.
+
+All alerts for one signature:
+  suricata_signature_id:2027766
+
+All Suricata alerts that carry a signature:
+  _exists_:suricata_signature_id
+
+High and medium severity Suricata alerts:
+  suricata_severity:[1 TO 2]
+
+Suricata alerts except one noisy signature:
+  wazuh_rule_id:86601 AND NOT suricata_signature_id:2027766
+
+Which signatures fire most: search wazuh_rule_id:86601, then use
+Show top values on suricata_signature (or suricata_signature_id).
+Show top values on suricata_severity gives the severity mix.
+
+NOTE verdicts by signature (find candidates for a rule note):
+  wazuh_rule_id:86601 AND gl2_llm_verdict:NOTE
+  (then Show top values on suricata_signature)
 
 ============================================================
 MITRE ATT&CK SEARCHES
@@ -296,8 +331,13 @@ Search by technique ID:
 DEDUP KEY SEARCHES
 ============================================================
 
-Find all instances of a specific rule on a host:
-  dedup_key:RULE_ID|HOSTNAME
+Find all instances of a specific rule on a host (the quotes are
+required — without them Graylog reports a query parsing error):
+  dedup_key:"RULE_ID|HOSTNAME"
+
+For Suricata, the rule part is the Wazuh rule 86601, a colon, then
+the signature ID:
+  dedup_key:"86601:2027766|HOSTNAME"
 
 Find all alerts for a specific Wazuh rule:
   wazuh_rule_id:RULE_ID

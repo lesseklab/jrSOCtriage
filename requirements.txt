@@ -41,9 +41,19 @@ dnspython>=2.8.0          # Thread-safe reverse DNS for ptr_lookup/rdns_lookup
 #
 # IDEAL CONFIGURATION (full stack):
 #   - Wazuh agents on all hosts
-#   - Suricata going to Wazuh (Wazuh normalizes Suricata severity
-#     into unified rule levels — enables consistent min_rule_level
-#     filtering across all alert sources)
+#   - Suricata going to Wazuh. Wazuh does NOT normalize Suricata: it
+#     files every Suricata alert as rule 86601 at level 3, whatever
+#     the signature. jrSOCtriage (1.2.1+) maps Suricata's own
+#     severity to the rule level so min_rule_level filtering works
+#     for Suricata too:
+#         Suricata severity 1 (high)    -> level 12
+#         Suricata severity 2 (medium)  -> level 8
+#         Suricata severity 3 (low)     -> level 5
+#         severity 4 and up             -> unchanged (Wazuh's 3)
+#     Severity comes from the signature's class type, not its name
+#     (some "ET INFO" signatures are severity 1). Each signature is
+#     also handled as its own rule (rule ID 86601:<signature ID>) for
+#     dedup, rate limits and rule notes.
 #   - Graylog aggregating all logs (enables context_logs in prompt)
 #   - Zeek on SPAN port (enables network flow context in prompt)
 #   - ntopng on SPAN port (enables L7 application protocol detection

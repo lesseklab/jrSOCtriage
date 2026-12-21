@@ -241,7 +241,9 @@ def build_alert_summary(alert, enrichment):
     lines = [
         f"- Time        : {timestamp}",
         f"- Rule ID     : {rule_id}",
-        f"- Level       : {rule_level}",
+        f"- Level       : {rule_level}"
+        + (f" (Suricata severity {enrichment.get('suricata_severity')}; 1 = high)"
+           if enrichment.get("suricata_severity") is not None else ""),
         f"- Description : {description}",
         f"- Agent/Host  : {agent_name} ({agent_ip})",
         f"- Canonical   : {enrichment.get('canonical_hostname', 'unknown')}",
@@ -1337,13 +1339,19 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
     if rules and rule_id:
         # rules.json may be either a dict keyed by rule_id, or a list of
         # rule entries each with a "rule_id" field. Handle both shapes.
+        # v1.2.1: a Suricata alert's rule key is "86601:<sid>"; a note on
+        # that signature wins, else the plain rule's note applies.
+        rule_key = str(enrichment.get("rule_key") or rule_id)
         rule_entry = None
         if isinstance(rules, dict):
-            rule_entry = rules.get(str(rule_id))
+            rule_entry = rules.get(rule_key) or rules.get(str(rule_id))
         elif isinstance(rules, list):
-            for r in rules:
-                if str(r.get("rule_id", "")) == str(rule_id):
-                    rule_entry = r
+            for want in (rule_key, str(rule_id)):
+                for r in rules:
+                    if str(r.get("rule_id", "")) == want:
+                        rule_entry = r
+                        break
+                if rule_entry is not None:
                     break
         rule_note  = rule_entry.get("note", "").strip() if rule_entry else ""
         host_notes = rule_entry.get("host_notes", {}) if rule_entry else {}

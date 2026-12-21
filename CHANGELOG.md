@@ -4,6 +4,146 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.2.1] — 2026-12-20
+
+**Suricata alerts are now handled per signature.** Wazuh files every Suricata
+alert under one rule, 86601, at one level, 3, whatever the signature. Until
+this release jrSOCtriage keyed deduplication, rate limits, rule notes and the
+frequency baseline on the Wazuh rule ID, so every Suricata signature on a host
+was treated as one rule, and Suricata's own severity was ignored.
+
+**Keys and passwords can now be stored encrypted.** Until this release every
+API key and password sat in config.json in plaintext. They can now live in a
+credential store, encrypted with the host's systemd credential key, and they
+are no longer sent to the Config page. Nothing moves on its own: you move
+them when you're ready, and you can move them back.
+
+### Fixed
+
+- **One Suricata signature could hide another on the same host.** All
+  Suricata alerts on a host shared one dedup window and one rate limit, so a
+  noisy, harmless signature could hold back a different, serious one: counted,
+  never triaged. Each signature now has its own dedup window, rate limit,
+  first-seen check and frequency baseline.
+- **Suricata severity was invisible to level filtering.** Every Suricata alert
+  arrived as level 3, so at the default `min_rule_level` of 6 no Suricata alert
+  ever reached the LLM, not even a severity-1 signature. Suricata's severity is
+  now mapped onto the rule level (see Changed).
+
+### Added
+
+- **Credential store.** Each key or password can live in config.json
+  (plaintext) or encrypted in `/var/lib/jrsoctriage/credstore`, one file per
+  credential, using systemd's credential encryption with the host key
+  (`systemd-creds`, systemd 250 or newer). config.json then holds a reference
+  such as `{"credstore": "OpenAI-3f9a"}` in place of the key. jrSOCtriage
+  decrypts the stored keys once at start-up, so nothing changes while it runs.
+  On the Config tab:
+  - **Move to store** / **Move to config.json** next to every key and
+    password, and **Move all** both ways. Each move encrypts, decrypts and
+    checks the result before config.json changes; a failure leaves that
+    credential where it was.
+  - **Enter…** sets a key or password in a separate window that sends it
+    straight to the server. A stored credential is replaced in the store.
+  - **Reveal…** shows a stored value in a separate window, with Show and Copy;
+    it hides and closes after 30 seconds.
+  - **Check for plaintext credentials** lists every credential still in
+    plaintext, and any copies of config.json in the install folder that hold
+    plaintext credentials (old backups).
+  - Moves, Enter and Reveal ask for your authenticator code (Reveal once per
+    5 minutes). Every action is logged without the value.
+- **Credential commands for an SSH session** (root, interface login and
+  authenticator code required): `--list-credentials`, `--show-credential`,
+  `--set-credential`, `--creds-to-store` and `--creds-to-plaintext` on
+  interface.py. They work while the web interface is stopped. See
+  running_instructions.txt → Credential store.
+- **Rules for one Suricata signature.** A rule ID can now name a single
+  signature: the Wazuh rule 86601, a colon, then the signature ID, for example
+  `86601:2027766`. Every rule field works per signature (note, host notes,
+  dedup silence, rate limit, conditions). A signature without its own rule uses
+  the `86601` rule, if there is one. The Rules tab shows the format under the
+  Rule ID field.
+- **New Graylog fields on Suricata alerts:** `suricata_signature_id`,
+  `suricata_signature` (the signature text) and `suricata_severity`
+  (Suricata's own severity: 1 = high, 2 = medium, 3 = low). All three can also
+  be used in rules.json conditions. See graylog_searches.txt.
+
+### Changed
+
+- **Suricata severity sets the rule level:**
+
+  | Suricata severity | Level |
+  |---|---|
+  | 1 | 12 |
+  | 2 | 8 |
+  | 3 | 5 |
+  | 4 and up | unchanged (Wazuh's 3) |
+
+  The mapped level is what `min_rule_level`, the longer timeout for level 10
+  and above, rule conditions, the prompt and Graylog's `wazuh_rule_level` use.
+  The prompt shows where it came from, e.g. `Level : 12 (Suricata severity 1;
+  1 = high)`. Note that severity comes from the signature's class type, not its
+  name: some "ET INFO" signatures are severity 1.
+- **Keys and passwords are no longer sent to the Config page. Explicit
+  credential entry and reveal operations use separate, non-caching windows
+  protected by authenticator verification.** The Config tab shows where each
+  one is stored ("stored (encrypted)", "stored
+  (plaintext)", "not set") instead of the value; keys and passwords are
+  changed with Enter…. Saving the Config tab never changes a stored key.
+  Before this release the page received every key in plaintext each time it
+  loaded. A Save from a page loaded before someone else saved is refused
+  (reload and make your change again).
+- **Removing an endpoint card removes its stored key** when you save.
+- **The Test endpoint button uses the saved key.** For a new card: Save
+  Config, use Enter key…, then Test endpoint.
+- **If a stored key can't be decrypted at start-up,** jrSOCtriage still
+  starts: an LLM endpoint with that key is switched off until the next
+  restart (each LLM call's log line says so), and any other feature runs
+  without it. The web interface shows the problem when you log in.
+- **Documentation:** the Suricata section of running_instructions.txt now
+  describes the per-signature handling; the Wazuh `local_rules.xml` workaround
+  for Suricata is no longer needed and has been removed. Fixed:
+  requirements.txt and the readme said Wazuh normalizes Suricata
+  severity into rule levels — it doesn't; jrSOCtriage now does. Fixed:
+  graylog_searches.txt's "level 10+" search used the GELF `level` field, which
+  holds syslog severity (0–7), so it never matched; it now uses
+  `wazuh_rule_level`. Fixed: the dedup-key search example was unquoted, which
+  Graylog rejects with a query parsing error; dedup-key searches must be
+  quoted.
+
+### Upgrading
+
+- Replace nine files — `enrich.py`, `gelf_shipper.py`, `rules.py`,
+  `database.py`, `main.py`, `prompt_builder.py`, `interface.py`, `ingest.py`,
+  `llm_caller.py` — add one new file, `credstore.py`, and restart both
+  services. `credstore.py` is required: the pipeline won't start without it.
+  No database or configuration change.
+- **Your keys stay where they are.** After the upgrade they are still in
+  config.json in plaintext; nothing is moved for you. Move them to the store
+  from the Config tab (or `--creds-to-store`) when you're ready, then restart
+  jrSOCtriage. New keys are saved in plaintext, so you can test one before
+  moving it.
+- **The credential store needs systemd 250 or newer** (`systemctl --version`).
+  On an older system, keep the keys in config.json: everything else works.
+- **Old copies of config.json keep their keys in plaintext.** After moving to
+  the store, use Check for plaintext credentials and delete the copies you no
+  longer need.
+- **History per signature starts at the upgrade.** Each signature on each host
+  counts as first-seen once, and Suricata baselines show "Baseline not yet
+  established" until three days of new history exist. Older records age out
+  with normal retention.
+- **More Suricata alerts may reach the LLM** if you filter by level: severity
+  1–3 signatures now have levels 12, 8 and 5. Check your `min_rule_level`.
+- **Graylog:** for Suricata alerts, `wazuh_rule_level` now holds the mapped
+  level (12, 8 or 5), not Wazuh's 3. Saved searches that filter Suricata by
+  level 3 need updating. Quote `dedup_key` values in searches (they contain
+  `|`, and for Suricata also `:`).
+- rules.json is read at start-up: restart the pipeline after editing rules.
+- A `force_escalate_if` on `suricata_severity` still works, but is no longer
+  needed to get serious signatures past a level filter.
+
+---
+
 ## [1.2.0] — 2026-12-19
 
 **This is the first part of 1.2, not all of it.** 1.2 isn't finished. The

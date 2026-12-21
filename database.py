@@ -646,6 +646,11 @@ def calculate_baseline(conn, config, rule_id, canonical_hostname, alert_ts=None)
 
     Returns dict with counts, averages, anomaly flags, and a
     human-readable baseline_note for the LLM prompt.
+
+    v1.2.1: rule_id may be a signature-keyed rule key ("86601:<sid>"). Then
+    the history is that signature's on this host, found by its dedup key
+    ("86601:<sid>|host", indexed), because alert_history.rule_id holds the
+    plain Wazuh rule (86601 for every Suricata alert).
     """
     multiplier        = config.get("processing", {}).get("baseline_multiplier", 2.0)
     min_baseline_days = config.get("processing", {}).get("min_baseline_days", 3)
@@ -661,6 +666,12 @@ def calculate_baseline(conn, config, rule_id, canonical_hostname, alert_ts=None)
     week_ago  = now - 604800
     two_weeks = now - (RETENTION_DAYS * 86400)
 
+    if ":" in str(rule_id):
+        _where = "dedup_key = ?"
+        _args = (f"{rule_id}|{canonical_hostname}",)
+    else:
+        _where = "rule_id = ? AND canonical_hostname = ?"
+        _args = (rule_id, canonical_hostname)
     try:
         row = conn.execute("""
             SELECT
@@ -670,9 +681,9 @@ def calculate_baseline(conn, config, rule_id, canonical_hostname, alert_ts=None)
                 SUM(COALESCE(count, 1))                                          as count_last_14d,
                 MIN(timestamp)                                                   as oldest_ts
             FROM alert_history
-            WHERE rule_id = ? AND canonical_hostname = ?
+            WHERE """ + _where + """
               AND timestamp >= ?
-        """, (hour_ago, day_ago, week_ago, rule_id, canonical_hostname, two_weeks)).fetchone()
+        """, (hour_ago, day_ago, week_ago) + _args + (two_weeks,)).fetchone()
     except sqlite3.OperationalError as e:
         logger.error(f"Baseline query failed for {rule_id}|{canonical_hostname}: {e}")
         # Return a safe empty baseline so downstream doesn't crash.
@@ -872,6 +883,30 @@ def is_first_seen(conn, rule_id, canonical_hostname, lookback_days=14):
     # whole alert.)
     if row is None:
         return False
+    return row["c"] == 0
+
+
+def is_first_seen_key(conn, dedup_key, lookback_days=14):
+    """
+    v1.2.1: first-seen for a signature-keyed rule (rule_key "86601:<sid>").
+    alert_history.rule_id holds the plain Wazuh rule ID (86601 for every
+    Suricata alert, which the baseline relies on), so a signature's history
+    is found by its dedup key ("86601:<sid>|host"), which carries the
+    signature. Same read-only query shape and the same fail-closed handling
+    as is_first_seen. Uses idx_dedup_key.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).timestamp()
+    try:
+        row = conn.execute(
+            """SELECT COUNT(*) as c FROM alert_history
+               WHERE dedup_key=? AND timestamp >= ?""",
+            (dedup_key, cutoff)
+        ).fetchone()
+    except sqlite3.OperationalError as e:
+        logger.error(f"First-seen query failed: {e}")
+        return False  # fail closed, as is_first_seen
+    if row is None:
+        return False  # DB-off _NullConnection, as is_first_seen
     return row["c"] == 0
 
 

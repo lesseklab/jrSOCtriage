@@ -213,14 +213,16 @@ Before you start, the local LLM server should already be running. The exact `lla
    - In the **Timeout** field, enter `30` (the reference value for gemma4:26b on a 24GB GPU).
    - In the **Max Concurrent** field, enter `1`.
 
-3. To add a cloud failover endpoint, click **Add Endpoint** again. For cloud types the card asks for an **API Key** instead of a URL — the provider's address is built in.
-   - For OpenAI (recommended): Type `openai`, Model `gpt-6-luna`, API Key `<your-openai-key>`, **Timeout** 35 seconds (with reasoning off, no call has reached that in our testing). Leave **Extended thinking / reasoning** at its default — Off for Luna.
-   - For Anthropic: Type `anthropic`, Model `claude-haiku-5-5`, API Key `<your-anthropic-key>`. Thinking is Off by default for Haiku 5.5 — leave it Off: with thinking on it marked about a third of its calls NOTE.
+3. To add a cloud failover endpoint, click **Add Endpoint** again. For cloud types the card has an **API Key** field instead of a URL — the provider's address is built in. Fill in the card, click **Save Config**, then click **Enter key…** on the card and paste the key into the window that opens. The key goes straight to the server; the page only shows "stored (plaintext)".
+   - For OpenAI (recommended): Type `openai`, Model `gpt-6-luna`, then **Enter key…** with your OpenAI key, **Timeout** 35 seconds (with reasoning off, no call has reached that in our testing). Leave **Extended thinking / reasoning** at its default — Off for Luna.
+   - For Anthropic: Type `anthropic`, Model `claude-haiku-5-5`, then **Enter key…** with your Anthropic key. Thinking is Off by default for Haiku 5.5 — leave it Off: with thinking on it marked about a third of its calls NOTE.
    - Gemini works, but in our 1.2 quality checks Gemini 3.8 Flash was only usable in a pinch, if you have no other choice, and Gemini 3.5 Flash-Lite failed — see `running_instructions.txt` → MODEL SELECTION.
 
    **GPT-6 Luna with reasoning off** is the 1.2 recommendation for the cloud endpoint: about 1.8 seconds per call at the median and the best investigation commands of the cloud models we tested (second only to local Qwen4 with thinking on). **Claude Haiku 5.5 with thinking off** has a tighter slow tail and suits very high volume, with weaker investigation. GPT-4o mini, the 1.1 recommendation, is no longer recommended: its speed is no longer consistent from day to day, and its investigation commands are not good. Enable anonymization for any cloud endpoint (Section 11).
 
-   Click **Test endpoint** on each card to check it before you save: it sends one made-up alert with the card's current settings and tells you what failed, if anything (connection, API key, model name, a rejected setting, credit, timeout, response format), along with the response time and how many thinking tokens were used (0 means thinking is off). Cloud tests are one billed call; it asks for your authenticator code.
+   Click **Test endpoint** on each card to check it: it sends one made-up alert with the card's settings and its saved key and tells you what failed, if anything (connection, API key, model name, a rejected setting, credit, timeout, response format), along with the response time and how many thinking tokens were used (0 means thinking is off). Cloud tests are one billed call; it asks for your authenticator code.
+
+   Once the keys work, you can move them into the encrypted credential store: **Move all to credential store** on the Config tab, then restart jrSOCtriage. See `running_instructions.txt` → Credential store.
 
 4. Order matters.  Within the config tab, on the LLM endpoints card, set the priority for each endpoint to set the order for fail-over or round robin.   
 

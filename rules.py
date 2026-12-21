@@ -347,6 +347,26 @@ def evaluate_conditions(conditions, enrichment, logic="AND"):
 
 
 # ---------------------------------------------------------------------------
+# Rule lookup (v1.2.1: signature-keyed entries)
+# ---------------------------------------------------------------------------
+
+def lookup_rule_entry(rules, rule_key):
+    """
+    v1.2.1: find the rules.json entry for a rule key. A Suricata alert's key
+    is "86601:<sid>": an entry for that exact signature wins, otherwise the
+    plain rule's entry ("86601") applies. Any other key is looked up as is.
+    Pure function; rules is the per-call copy load_rules returns.
+    """
+    if not rules:
+        return None
+    key = str(rule_key)
+    entry = rules.get(key)
+    if entry is None and ":" in key:
+        entry = rules.get(key.split(":", 1)[0])
+    return entry
+
+
+# ---------------------------------------------------------------------------
 # Main rules engine decision
 # ---------------------------------------------------------------------------
 
@@ -365,8 +385,14 @@ def evaluate_rule(rule_id, enrichment, config, conn, rules=None):
     }
     """
     from database import (
-        check_rate_limit, is_first_seen, is_in_maintenance_mode,
+        check_rate_limit, is_first_seen, is_first_seen_key,
+        is_in_maintenance_mode,
     )
+
+    # v1.2.1: rule_id is the rule key — "86601:<sid>" for a Suricata alert
+    # (each signature gets its own first-seen and rate-limit count), the
+    # plain rule ID otherwise.
+    rule_key = str(rule_id)
 
     canonical_hostname = enrichment.get("canonical_hostname", "unknown")
 
@@ -398,7 +424,13 @@ def evaluate_rule(rule_id, enrichment, config, conn, rules=None):
     filtering = config.get("filtering", {})
     if filtering.get("escalate_first_seen_rule", True):
         lookback = filtering.get("first_seen_lookback_days", 14)
-        if is_first_seen(conn, rule_id, canonical_hostname, lookback_days=lookback):
+        if ":" in rule_key:
+            _first = is_first_seen_key(
+                conn, enrichment.get("dedup_key", f"{rule_key}|{canonical_hostname}"),
+                lookback_days=lookback)
+        else:
+            _first = is_first_seen(conn, rule_id, canonical_hostname, lookback_days=lookback)
+        if _first:
             result["first_seen"] = True
             result["force_escalate"] = True
             result["should_escalate"] = True
@@ -410,7 +442,7 @@ def evaluate_rule(rule_id, enrichment, config, conn, rules=None):
     if rules is None:
         rules = load_rules(config)
 
-    rule_entry = rules.get(str(rule_id))
+    rule_entry = lookup_rule_entry(rules, rule_key)
 
     if not rule_entry:
         # No rule entry — return first-seen result or defer
@@ -463,7 +495,7 @@ def evaluate_rule(rule_id, enrichment, config, conn, rules=None):
     max_per_hour = rule_entry.get("max_escalations_per_hour")
     if max_per_hour is not None and result["should_escalate"] is not False:
         scope = rule_entry.get("rate_limit_scope", "host")
-        if not check_rate_limit(conn, rule_id, canonical_hostname, max_per_hour, scope):
+        if not check_rate_limit(conn, rule_key, canonical_hostname, max_per_hour, scope):
             result["should_escalate"] = False
             result["rate_limit_hit"]  = True
             result["reason"] = (
@@ -489,11 +521,14 @@ def record_rule_escalation(conn, rule_id, canonical_hostname, rules=None, config
     """
     from database import record_escalation
 
+    # v1.2.1: rule_id is the rule key ("86601:<sid>" for Suricata), so the
+    # count is per signature; the scope comes from the entry that applies.
     scope = "host"
-    if rules and str(rule_id) in rules:
-        scope = rules[str(rule_id)].get("rate_limit_scope", "host")
+    entry = lookup_rule_entry(rules, rule_id)
+    if entry:
+        scope = entry.get("rate_limit_scope", "host")
 
-    record_escalation(conn, rule_id, canonical_hostname, scope=scope)
+    record_escalation(conn, str(rule_id), canonical_hostname, scope=scope)
 
 
 # ---------------------------------------------------------------------------
