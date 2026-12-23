@@ -2,7 +2,8 @@
 """
 jrSOCtriage - Email Sender Module
 Sends alert notification emails via SMTP.
-Only called when VERDICT == NOTIFY and CONFIDENCE >= min_confidence_to_email.
+Which alerts are emailed is decided by llm_caller.should_email, which
+correlations by correlation.email_kind.
 """
 
 import html
@@ -220,13 +221,68 @@ DEDUP KEY : {dedup_key}{prompt_section}
     return subject, plain, html_body
 
 
+def build_correlation_email(c, config, prompt=None):
+    """
+    Build a plain text + HTML email for a correlation. c is the dict
+    send_correlation_email makes. Returns (subject, plain_text, html_text).
+    """
+    email_cfg, r, host = config.get("email", {}), c["record"], c["host"]
+    if c["kind"] == "note":
+        prefix = email_cfg.get("subject_prefix_note", "[jrSOC NOTE]")
+    else:
+        prefix = email_cfg.get("subject_prefix_notify", email_cfg.get("subject_prefix", "[jrSOC ALERT]"))
+    confidence = r.get("gl2_corr_confidence") or "?"
+    label = (r.get("gl2_corr_relation") or "NO RELATIONSHIP").replace("_", " ")
+    model, endpoint = r.get("gl2_corr_model") or "", r.get("gl2_corr_endpoint") or ""
+    by = f" — {model} ({endpoint})" if endpoint else ""
+    subject = f"{prefix} [{confidence}][{label}] Correlation {len(c['alerts'])} alerts on {host}{by}"
+
+    lines = []
+    for i, a in enumerate(c["alerts"], 1):
+        rule = a.get("rule") or {}
+        lines.append(f"{i}. {a.get('timestamp', '?')}  [{rule.get('level', '?')}] {rule.get('id', '?')} "
+                     f"{rule.get('description', '?')}{'  (linked)' if i in c['linked'] else ''}\n"
+                     f"   wazuh_alert_id: {a.get('id', 'N/A')}")
+    fields = [("Relationship", label), ("Verdict", r.get("gl2_corr_verdict") or "?"), ("Confidence", confidence),
+              ("Host", host), ("Graylog search", f"gl2_corr_id:{r.get('gl2_corr_id')}")]
+    sections = [("Summary", r.get("gl2_corr_summary") or "No summary provided"), ("Alerts", "\n".join(lines)),
+                ("Reasoning", r.get("gl2_corr_reasoning") or "No reasoning provided"),
+                ("Other relationships", r.get("gl2_corr_other") or "None"),
+                ("Missing info", r.get("gl2_corr_missing") or "None")]
+    if prompt:
+        sections.append(("Full prompt", prompt))
+
+    plain = "jrSOC CORRELATION\n=================\n\n" + "\n".join(f"{k.upper():<14} : {v}" for k, v in fields)
+    plain += "".join(f"\n\n{k.upper()}\n{'-' * len(k)}\n{v}" for k, v in sections)
+
+    # Everything is escaped, for the reason given in build_email.
+    color = {"HIGH": "#d32f2f", "MEDIUM": "#f57c00", "LOW": "#388e3c"}.get(confidence, "#555555")
+    lab = "font-weight:bold;color:#555;font-size:11px;text-transform:uppercase;letter-spacing:0.5px"
+    pre = "white-space:pre-wrap;word-wrap:break-word;font-family:monospace;margin:3px 0 0"
+    out = "".join(f'<div style="margin-bottom:12px"><div style="{lab}">{html.escape(k)}</div>'
+                  f'<div>{html.escape(str(v))}</div></div>' for k, v in fields)
+    out += "".join(f'<div style="margin:16px 0;padding:12px;background:#f5f5f5;border-left:3px solid {color}">'
+                   f'<div style="{lab}">{html.escape(k)}</div>'
+                   f'<pre style="{pre};font-size:{11 if k == "Full prompt" else 13}px">{html.escape(str(v))}</pre></div>'
+                   for k, v in sections)
+    html_body = (
+        '<!DOCTYPE html><html><head><meta charset="UTF-8"></head>'
+        '<body style="font-family:monospace;font-size:13px;color:#222;background:#f9f9f9;padding:20px">'
+        '<div style="background:#1a1a2e;color:#e0e0e0;padding:16px 20px;border-radius:6px 6px 0 0;font-size:16px;'
+        f'font-weight:bold">⚠ jrSOC CORRELATION {html.escape(label)} <span style="background:{color};color:white;'
+        f'padding:3px 10px;border-radius:4px;font-size:12px">{html.escape(confidence)}</span></div>'
+        f'<div style="background:white;border:1px solid #ddd;padding:20px">{out}</div></body></html>')
+    return subject, plain, html_body
+
+
 # ---------------------------------------------------------------------------
 # SMTP sender
 # ---------------------------------------------------------------------------
 
-def send_email(alert, enrichment, baseline, llm_result, config, prompt=None):
+def send_email(alert, enrichment, baseline, llm_result, config, prompt=None, correlation=None):
     """
-    Send a triage notification email.
+    Send a triage notification email, or a correlation's when `correlation`
+    is given (see send_correlation_email).
     Only call this after should_email() returns True.
     Returns True on success, False on failure.
     """
@@ -271,9 +327,12 @@ def send_email(alert, enrichment, baseline, llm_result, config, prompt=None):
         )
         return False
 
-    subject, plain, html_body = build_email(
-        alert, enrichment, baseline, llm_result, config, prompt=prompt
-    )
+    if correlation:
+        subject, plain, html_body = build_correlation_email(correlation, config, prompt=prompt)
+    else:
+        subject, plain, html_body = build_email(
+            alert, enrichment, baseline, llm_result, config, prompt=prompt
+        )
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
@@ -314,6 +373,18 @@ def send_email(alert, enrichment, baseline, llm_result, config, prompt=None):
     except (OSError, TimeoutError) as e:
         logger.error(f"Email connection error: {e}")
         return False
+
+
+def send_correlation_email(kind, record, alerts, linked, host, config, prompt=None):
+    """
+    Send one correlation's email. kind is "notify" (to_address, alert prefix)
+    or "note" (note_address, note prefix), whatever the verdict says: a
+    SUSPICIOUS correlation goes out as an alert even with SUPPRESS.
+    alerts are the member alerts in prompt order, linked their numbers (1..n).
+    Returns True on success, False on failure.
+    """
+    return send_email(None, None, None, {"verdict": "NOTE" if kind == "note" else "NOTIFY"}, config, prompt=prompt,
+                      correlation={"kind": kind, "record": record, "alerts": alerts, "linked": linked, "host": host})
 
 
 # ---------------------------------------------------------------------------

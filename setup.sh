@@ -111,6 +111,8 @@ main.py
 interface.py
 anonymize.py
 burst.py
+correlation.py
+credstore.py
 database.py
 dedup.py
 email_sender.py
@@ -128,6 +130,7 @@ model_support.py
 ntopng_fetch.py
 prompt_builder.py
 rules.py
+run_summary.py
 wazuh_import.py
 zeek_fetch.py
 "
@@ -386,7 +389,7 @@ else
     echo "    import graph resolves (including deferred imports)"
 fi
 
-PIPELINE_MODULES="anonymize burst database dedup email_sender enrich gelf_shipper graylog_fetch http_session ingest lag_logger llm_caller main maintenance merge_hosts model_support ntopng_fetch prompt_builder rules wazuh_import zeek_fetch"
+PIPELINE_MODULES="anonymize burst correlation credstore database dedup email_sender enrich gelf_shipper graylog_fetch http_session ingest lag_logger llm_caller main maintenance merge_hosts model_support ntopng_fetch prompt_builder rules wazuh_import zeek_fetch"
 
 IMPORT_FAIL=0
 for m in $PIPELINE_MODULES; do

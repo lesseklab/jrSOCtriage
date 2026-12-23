@@ -164,7 +164,15 @@ DEDUPLICATION
 dedup_silence_seconds (optional)
   Per-rule override of the global dedup_silence_seconds in config.json.
   Identical rule+host combinations within this window are collapsed.
-  Default: global config value (currently 240 seconds)
+  For sudo, SSH logins, Windows logons and Suricata, dedup also compares
+  who, what or from where; see WHAT COUNTS AS A REPEAT in
+  running_instructions.txt.
+  Default: global config value (currently 240 seconds). Leave it out to
+  use that.
+
+  Before 1.2.2 the Rules tab filled in 3600 for every rule without a
+  value and saved it. If you have edited rules there, check them for a
+  3600 you didn't choose and clear the field.
 
   Example: silence FIM alerts for 1 hour per host during storms
   "dedup_silence_seconds": 3600
@@ -446,6 +454,48 @@ NEVER use never_escalate or external_ips-only escalate_if on:
 A local privilege escalation or compromised internal host does not
 need an external IP to be a serious incident. Rules that gate on
 external_ips for these categories create dangerous blind spots.
+
+============================================================
+CORRELATION RULES (1.2.2)
+============================================================
+
+Only used when alert correlation is on. They keep routine alerts out of
+correlation groups and so save LLM calls. The alerts themselves are not
+affected: they still get their own triage and their own records.
+
+They are a second list in rules.json, next to "rules":
+
+  {
+    "rules": [ ... ],
+    "correlation_rules": [
+      {
+        "rule_ids": ["60106", "60137"],
+        "hosts": ["DC01", "DC02"],
+        "comment": "Domain controller logons and logoffs"
+      }
+    ]
+  }
+
+rule_ids (required)
+  One ID: alerts from that rule never take part in correlation.
+  Two or more: they are taken out of a group when at least two different
+  ones are in it. In the example, a logon next to a logoff comes out, but a
+  logon next to a new user account stays in.
+  One Suricata signature: the Wazuh rule 86601, a colon, then the
+  signature ID, e.g. "86601:2027766". "86601" alone means every signature.
+
+hosts (optional)
+  Canonical hostnames the rule applies to. Empty or left out: every host.
+
+comment (optional)
+  For you. Never sent to the LLM.
+
+If fewer than two alerts are left in the group, there is no correlation
+call. A rule works by rule ID and doesn't look at who logged on, so a
+person's logon and logoff inside one window come out as well.
+
+In the Rules tab: + Add Correlation Rule. Restart the pipeline after
+saving.
 
 ============================================================
 EXAMPLE rules.json

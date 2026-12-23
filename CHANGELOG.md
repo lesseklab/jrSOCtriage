@@ -4,6 +4,132 @@ All notable changes to jrSOCtriage are documented here.
 
 ---
 
+## [1.2.2] — 2026-12-23
+
+**jrSOCtriage can now look at alerts together.** Triage judges one alert at a
+time, and still does. Alert correlation adds a second question about the alerts
+that arrive on one host within a minute: are these connected, and do they need
+attention as a group? It is off by default, because it adds LLM calls.
+
+**Dedup no longer hides a different event behind the same rule.** This is the
+biggest change to dedup since 1.0. Dedup keyed on the rule and the host, so
+two different sudo commands within a few minutes counted as one alert and the
+second was never triaged.
+
+**Upgrading from 1.2.1: check your LLM endpoint cards.** Two bugs on the Config
+tab could change endpoint settings or move an API key to another card. See
+Fixed and Upgrade notes.
+
+### Fixed
+
+- **A different event could be dropped as a repeat.** One example from our
+  testing: a new account was created with sudo, and four seconds later it was
+  added to the sudo group. Both are Wazuh rule 5402, so the second, more serious
+  command was counted and never triaged. Dedup now also compares:
+
+  | Alert | Also compared |
+  |---|---|
+  | sudo (5402, 5407) | user, target account and command |
+  | SSH login (5715, 17101) | user and source address |
+  | Windows logon (60106) | the account, when it is a person's |
+  | Suricata | the external address |
+
+  The same event repeated inside the window is still one alert. At most 5
+  different ones per rule and host get their own triage in each window; after
+  that the rest share one, so a storm can't turn into thousands of LLM calls.
+  When that happens the Stats line in the log ends with `dedup_detail_limit=N`.
+  In our lab this added 1 to 2% more LLM calls. `dedup_key` in Graylog, email
+  and the database is unchanged. Other rules work as before.
+- **API keys could end up on the wrong endpoint card (1.2.1).** Removing an
+  endpoint card and then saving twice without reloading the page moved the
+  keys of the cards after it, and the last one lost its key. A key could then be
+  sent to another provider.
+- **Endpoint cards could go back to old values.** Adding or removing an
+  endpoint card put every card back to the values from when the page was
+  opened, and the next save wrote them. Timeouts, models and priorities could
+  change without notice.
+- **Enter key… kept asking to save first** on a new endpoint card until the page
+  was reloaded (1.2.1).
+- **The Rules tab set a one-hour dedup nobody asked for.** A new rule started with
+  a dedup silence of 3600 seconds, and a rule with none was shown as 3600 and saved
+  that way. An empty field now stays empty and uses the global setting.
+
+### Added
+
+- **Alert correlation** (Config tab → Alert correlation; off by default, also on
+  upgrade). This is an extra step, not a replacement: every alert is still triaged on
+  its own, exactly as before. Then the alerts that arrived on one host inside a window
+  (60 seconds, 4 alerts by default) also go to the LLM together, in one more call that
+  asks whether they are connected.
+  - It makes its own record with one of six labels (same activity or related,
+    each benign or suspicious; unrelated; insufficient evidence) and its own
+    NOTIFY / NOTE / SUPPRESS. It never changes the verdict of an alert in the group,
+    and it isn't told what those verdicts were.
+  - It works on one host at a time. The same activity spread over several hosts
+    is not connected in this version.
+  - Alerts below your triage level can take part, so correlation can see a
+    pattern in alerts that would not be triaged on their own. Its own minimum
+    level setting changes that.
+  - **It costs LLM calls.** In our lab, which triages every alert, it added about 20%.
+    The prompts hold several alerts, so models with a small context window may
+    struggle. Groups and settings are read at start-up.
+- **Correlation LLM and a backup.** Correlation can use its own endpoint, so it can
+  run with thinking on while triage runs with it off. A second one answers when the
+  first times out or fails. Without either, correlation uses the normal endpoints.
+  **Keep thinking on for correlation:** with it off, all three models we tested
+  missed things they caught with it on. If triage and correlation would share one local
+  card, we recommend a cloud model for correlation. See running_instructions.txt.
+- **Correlation rules** (Rules tab, `correlation_rules` in rules.json) keep routine
+  pairs out of correlation. One rule ID: that rule never takes part. Two or more: they
+  are left out when at least two of them are in the group. A group with fewer than two
+  alerts left makes no LLM call. In our lab, one rule for a domain controller's own
+  logons and logoffs removed about 70% of the calls.
+- **Correlation emails.** NOTIFY and NOTE follow the same rules as triage emails. A group
+  labelled suspicious is always emailed to the alert address, whatever its verdict
+  and confidence. The subject carries the label and the word Correlation. You can
+  get two emails about one incident: one for the alert, one for the group.
+- **New Graylog fields.** Correlation records use `gl2_corr_*` fields and
+  `gl2_corr_record:true`. Alerts that were looked at together carry
+  `gl2_corr_candidate`. **Saved searches and alerts on `gl2_llm_verdict` show triage
+  only;** add `gl2_corr_verdict` to see correlation too. See graylog_searches.txt.
+- **run_summary.py:** verdicts, response times, output tokens and failures per
+  endpoint, from the service's own log.
+
+### Changed
+
+- **What counts as local is now your network map.** For Suricata, a private address or
+  any network listed in hosts.json is local; anything else is external.
+- **Local endpoints on the same server share one queue.** Two cards that point at one
+  llama.cpp or Ollama server no longer send it two calls at once, and waiting for a
+  turn doesn't count against the timeout. If their Max Concurrent values differ, the lower one
+  applies to both.
+
+- **Documentation:** new sections on alert correlation, correlation rules, what counts
+  as a repeat, and sizing correlation. Fixed: the readme said `always_include` networks
+  bypass dedup (nothing does); config_instructions.txt said rules.json is picked up without a
+  restart, and that a blank `note_address` falls back to `to_address` (a blank one
+  means no NOTE emails).
+
+### Tested
+
+- One hour at 200 times our lab's alert volume with correlation on: 334,581 alerts
+  (a rate of 8 million a day), 3,200 triage calls and 1,721 correlations. Every
+  alert was accounted for, at 10% of one CPU core and under 0.5 GB of memory. The size
+  is about 2,000 hosts with an agent plus 2,400 devices seen only on the network.
+
+### Upgrade notes
+
+1. **Check every endpoint card:** model, timeout, priority, and **Test endpoint** for
+   the key. If you removed a card in 1.2.1, treat a key that was on the wrong card as sent
+   to that provider, and replace it.
+2. **Check your rules for a dedup of 3600** you didn't choose. Clear the field to use the
+   global setting.
+3. **If you use public addresses inside your network,** list those networks in hosts.json.
+4. **Turning correlation on:** start with the defaults and look at a day of
+   `gl2_corr_record:true` in Graylog before you add correlation rules.
+
+---
+
 ## [1.2.1] — 2026-12-20
 
 **Suricata alerts are now handled per signature.** Wazuh files every Suricata

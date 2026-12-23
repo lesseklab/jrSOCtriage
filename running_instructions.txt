@@ -104,7 +104,8 @@ DEDUPLICATION VERSUS WAZUH FREQUENCY THRESHOLDS AND TIMEOUTS
 -----------------------------------------------------------
 
 How jrSOCtriage's dedup works: it groups alerts by Wazuh rule and
-host. The first alert is triaged at once and opens a window of
+host, and for a few rules also by who did what (see WHAT COUNTS AS A
+REPEAT). The first alert is triaged at once and opens a window of
 dedup_silence_seconds (default 240), timed from that first alert.
 Repeats inside the window are not triaged or shipped; they are
 counted. Repeats do not extend the window. If the rule is still
@@ -140,7 +141,7 @@ How the mechanisms compare:
     after 5" means the first four occurrences are invisible. For a
     genuine low-and-slow signal that occurs a few times and stops,
     a frequency threshold can miss it entirely; deduplication
-    cannot, because the first occurrence always reaches triage.
+    does not hold back the first occurrence.
 
   - Versus a Wazuh timeout suppression (a rule that fires once and
     is then ignored for N seconds): jrSOCtriage's dedup works about
@@ -1029,6 +1030,19 @@ that fail the local call, and with burst mode on, alerts that would
 otherwise wait behind a slow local call); or filter more aggressively
 at the rule layer to keep the LLM from being asked to evaluate
 scanner traffic.
+
+December 2026, 1.2.2 with alert correlation on: 200x for one hour, on
+the standard Python build, with GPT-6 Luna for triage (reasoning off)
+and for correlation (reasoning on). 334,581 alerts in the hour (a rate of
+8.0M a day), 94% removed by dedup, 3,200 triage calls and 1,721
+correlations. Correlation rules kept another 4,432 groups from making a
+call. Read, completed and written counts matched; nothing failed or was
+pending. 10.3% of one CPU core, 1.11 ms per alert, 0.49 GB peak memory.
+For five minutes a surge of 650 triage calls a minute met an endpoint
+limit of 20 at once, about a third of what the sizing formula asks for.
+Alerts ran up to 100 seconds late and the backlog then cleared by
+itself. Correlation kept up throughout. In size this is about 2,000
+hosts with an agent plus 2,400 devices seen only on the network.
 
 WHAT WAS NOT EXERCISED
 ----------------------
@@ -2844,9 +2858,14 @@ VERIFYING THE PIPELINE IS WORKING
    deduped = alerts suppressed by dedup silence window — not lost,
              just collapsed because the same rule+host was seen
              recently. Normal to be high on noisy environments.
+             dedup_detail_limit=N at the end of the line (1.2.2)
+             means N alerts went past the limit described under
+             WHAT COUNTS AS A REPEAT.
    shipped = unique alerts enriched and sent to Graylog
    triaged = alerts reviewed by the LLM
-   emailed = NOTIFY verdicts sent to the analyst
+   emailed = triage emails sent to the analyst. Correlation emails
+             are logged ("Email sent (correlation, ...)") but not
+             counted here.
    llm_rpm = LLM requests per minute, rolling rate since the last
              stats line. Useful for spotting LLM saturation: a
              healthy pipeline produces a steady rate; a value
@@ -3557,6 +3576,216 @@ missing or can't be parsed, the Graylog timestamp falls back to the
 ship time; wazuh_first_seen always holds the Wazuh value.
 
 ============================================================
+ALERT CORRELATION (1.2.2)
+============================================================
+
+Triage judges one alert at a time. Correlation asks a second
+question about alerts that arrive close together on one host: are
+they connected, and do they need attention as a group? A new
+account, then that account added to the administrators, then a login
+with it can each look ordinary. Together they don't.
+
+It is off by default, also after an upgrade, because it adds LLM
+calls. Turn it on in the Config tab (Alert correlation) or with
+jrsoc_correlation.enabled, then restart the pipeline.
+
+HOW IT WORKS
+------------------------------------------------------------
+
+  1. The first alert on a host that gets past dedup opens a window
+     (60 seconds by default). Alerts on the same host join it until it
+     closes or holds the maximum (4 by default); the next one after
+     that opens another group.
+  2. A window with one alert makes no call. With two or more, one
+     extra LLM call gets the alerts and the same context each had in
+     its own triage. It is not told what triage decided about them.
+  3. The answer is a record of its own in Graylog, with a
+     relationship and a verdict. It never changes the verdict or the
+     record of an alert in the group.
+
+The relationship is one of six labels:
+
+  SAME ACTIVITY BENIGN        one action caused the alerts; harmless
+  SAME ACTIVITY SUSPICIOUS    one action caused them; probably not
+  RELATED BENIGN              separate actions that connect; harmless
+  RELATED SUSPICIOUS          separate actions that connect; probably
+                              not harmless
+  UNRELATED                   they only happened close together
+  INSUFFICIENT EVIDENCE       the alerts don't show either way
+
+The verdict (NOTIFY, NOTE or SUPPRESS) is a separate answer. A group
+can be UNRELATED and still be NOTIFY: the alerts have nothing to do
+with each other, but one of them needs a look.
+
+WHAT IT DOESN'T DO
+------------------------------------------------------------
+
+  - It looks at one host at a time. One source logging in to ten
+    machines is ten separate groups, and nothing connects them in
+    this version.
+  - It only knows what your sensors report. If nothing alerts, there
+    is nothing to judge. In one of our tests a harmless script copied a
+    file to several Linux hosts over SSH and ran commands there. The
+    logins alerted. The copy, the commands and the settings they changed
+    did not, so no LLM could have seen them. An EDR or command auditing
+    on the hosts is what covers that.
+  - A site note that vouches for an administrator's workstation also
+    vouches for whoever takes that workstation over. Name the accounts
+    and the sources, and keep such notes narrow.
+  - Groups that are open or waiting when the pipeline stops are lost.
+    The alerts in them still have their own triage.
+
+WHAT IT COSTS
+------------------------------------------------------------
+
+In our lab, which sends every alert to the LLM, correlation added
+about 20% more calls. If you triage from level 5 or 6 up, the share is
+larger: correlation has its own minimum level, and at the default of 0
+it also looks at alerts too low for triage. That is how it can notice
+a pattern in small things. Raise jrsoc_correlation.min_rule_level for
+fewer calls.
+
+Each prompt holds several alerts. Ours reached about 75,000
+characters with 6 alerts. A model with a small context window may
+have trouble; lower the maximum alerts, down to 2.
+
+Correlation rules (Rules tab) remove routine pairs, and they can save
+most of the cost. On our domain controllers one rule for the logon and
+logoff events (60106 and 60137) removed about 70% of the calls. Look
+at a day of gl2_corr_record:"true" in Graylog first, and write rules
+for the pairs that keep coming back as harmless. See
+rules_instructions.txt.
+
+WHICH LLM TO USE
+------------------------------------------------------------
+
+KEEP THINKING ON FOR CORRELATION. We tested three models with it on and
+off, and with it off every one missed things it caught with it on (see
+WHAT WE MEASURED below).
+
+Without a setting, correlation uses your normal endpoints, with the
+thinking setting they have for triage. If that is off, it is off for
+correlation too. Give correlation its own in the Alert correlation card:
+
+  - Correlation LLM: used only for correlation, never for triage, so it
+    can think while triage stays fast. Check that Extended thinking /
+    reasoning is On in its card: in triage the default for GPT-6 Luna
+    and Claude Haiku 5.5 is Off.
+  - Backup correlation LLM: answers when the first one times out or
+    fails. A cloud model suits this, because it doesn't wait for your
+    local server. Correlations waiting their turn on a busy local
+    server do NOT move to the backup.
+  - If both fail, the normal endpoints are tried. If those fail too, the
+    record says FAILED.
+
+A correlation LLM on the same local server as your triage endpoint
+shares its queue: one call at a time between them (or as many as
+max_concurrent allows). A long correlation answer then holds up triage
+behind it.
+
+RECOMMENDED: if triage and correlation would share one local card, use
+a cloud model such as GPT-6 Luna, with reasoning on, for correlation.
+We ran both on one 24 GB card with a thinking local model and a
+100-second timeout. Correlation timed out once in about 13 quiet
+hours, and six times in two and a half hours of busy admin work. The
+backup answered every time, but each timeout held the card for 100
+seconds while triage waited. The busy hours are when you need it most.
+
+Use a local model for correlation if it has a card of its own, or if
+alerts can't leave your network. If it has to share a card, set a long
+timeout (we used 100 seconds), add a backup, and set the burst
+queue-wait high enough that an ordinary correlation doesn't set burst
+mode off (we used 75 seconds).
+
+WHAT WE MEASURED (December 2026): 12 saved groups, 5 runs each, 60
+answers per column, compared with our own answers.
+
+                              Qwen4-35B-A3B  GPT-6 Luna  Haiku 5.5
+                              (local)
+  Thinking                       off    on    off    on    off    on
+
+  Matched our answer, of 60       36    55     44    42     28    42
+  Right connection, of 60         37    55     48    59     33    54
+  New account given sudo:
+    said NOTIFY, of 5              4     5      5     5      5     5
+  Unexplained Administrator
+    logon: flagged, of 5           0     5      0     5      0     5
+  Harmless group marked NOTE
+    or NOTIFY, of 45               0     0      4    12      7     7
+  Average seconds                  7    27      3    12      3    12
+  Slowest 5% took at least        12    58      4    23      5    21
+  Price per call, cents            -     -   0.14  0.21   0.21  0.31
+
+  - Thinking off misses things. The Administrator logon was on a domain
+    controller, and the site notes did not cover it. All three models
+    flagged it every time with thinking on and suppressed it every time
+    with thinking off. Two separate logon sessions became "the same
+    activity" every time for Qwen4 and Haiku with thinking off.
+  - Qwen4 with thinking on matched our answers most often and raised no
+    false alarms. The groups came from its own records, which favors
+    it. It is also the slowest, which is what hurts on a shared card.
+  - Luna with reasoning on was best at finding the connection. It marks
+    more harmless work NOTE, so expect some more emails.
+  - Haiku with thinking on is close to Luna, at the same speed, but 6
+    of its 60 answers were longer than the 4,096 tokens jrSOCtriage
+    allows a cloud model. Those would be cut off, so give it a backup.
+
+It is a small test on one network. It is about correlation only and
+says nothing about triage.
+
+EMAILS
+------------------------------------------------------------
+
+Correlation records are emailed by these rules:
+
+  - A SUSPICIOUS label (SAME ACTIVITY or RELATED) is always emailed
+    to email.to_address, whatever the verdict and confidence. The two
+    minimum-confidence settings don't apply to it.
+  - Any other NOTIFY or NOTE follows the same rules as a triage email.
+
+The subject carries the label and the word Correlation:
+
+  [jrSOC ALERT] [MEDIUM][RELATED SUSPICIOUS] Correlation 3 alerts on
+  HOST - model (endpoint)
+
+One incident can send two emails: one for an alert, one for the
+group. That is intended.
+
+Admin work can send several. Each group covers a short window, so an
+hour of creating accounts or changing servers can be emailed as
+several groups. We got seven correlation emails in an hour of work on
+a domain controller and a backup.
+
+IN GRAYLOG AND THE LOG
+------------------------------------------------------------
+
+Correlation records use gl2_corr_* fields, never gl2_llm_*. Saved
+searches, dashboards and alerts on gl2_llm_verdict or
+gl2_triage_complete therefore show triage only. Add gl2_corr_verdict
+to see both. All fields and searches are in graylog_searches.txt.
+
+  Correlation      : on - window 60 s, max 4 alerts, ...
+      Start-up. Shows the settings and the LLMs in the order they are
+      tried.
+  Correlated: HOST 3 alerts | RELATED_BENIGN | SUPPRESS / HIGH | ...
+      One finished group. took= counts from the moment it closed.
+  ... stopped by a correlation rule
+      A rule left fewer than two alerts, so no call was made.
+  Correlation is behind / Correlation has caught up
+      More groups than threads. They wait; none are dropped.
+
+SIZING
+------------------------------------------------------------
+
+Correlation has no workers setting. It starts a thread per group, up
+to what is left of the total worker ceiling (max_total_workers, 260 by
+default) after Max Workers and burst. If those two already reach the
+ceiling, correlation doesn't run and the start-up log says so.
+
+What you do size is max_concurrent on the endpoint it uses; see
+SIZING CORRELATION under HOW TO SIZE WORKERS FOR YOUR DEPLOYMENT.
+
+============================================================
 FREE-THREADED PYTHON (GIL LIMIT ON WORKERS)
 ============================================================
 
@@ -3658,6 +3887,38 @@ first occurrence. Repeats do not extend it. A burst that lasts longer
 than the window is triaged again once per window: when the window
 ends, the next occurrence is triaged as a new alert (with an
 up-to-date frequency baseline) and opens a new window.
+
+WHAT COUNTS AS A REPEAT (1.2.2): the same Wazuh rule on the same
+host. Some Wazuh rules cover very different events, though: every sudo
+command is rule 5402, so before 1.2.2 a second, different command
+inside the window was dropped as a repeat. For these rules dedup also
+compares what makes the event different:
+
+  sudo (5402, 5407)              user, target account and command
+  SSH login (5715, 17101)        user and source address
+  Windows logon (60106)          the account, when it is a person's.
+                                 Machine accounts (ending in $) and
+                                 built-in ones are treated as before.
+  Suricata                       the external address. Local addresses
+                                 are treated as before.
+
+  - "External" means neither private nor in your network map
+    (networks in hosts.json). If you use public addresses inside your
+    network, list them there.
+  - The limit: at most 5 different events per rule and host get their
+    own triage in one window. After that the rest share a single window,
+    so a storm of different events can't become thousands of LLM calls.
+    When it is hit, the Stats line ends with dedup_detail_limit=N.
+  - The same user running the same command again inside the window is
+    still a repeat.
+  - Failed logins are not on the list. How many there are is what
+    matters, and the frequency baseline counts them.
+  - Nothing skips dedup. always_include sends an alert to the LLM
+    whatever its level, once it is past dedup.
+  - dedup_key looks the same as before in Graylog, email and the
+    database.
+
+In our lab this added 1 to 2% more LLM calls.
 
 After Wazuh-side filtering, dedup_silence_seconds is the single
 most powerful knob for controlling jrSOCtriage's LLM call volume.
@@ -3921,7 +4182,9 @@ the window may be too wide:
     the dedup key is (rule_id, canonical_hostname) and that's
     actually disambiguating in your environment. (For Suricata the
     rule part is the Wazuh rule 86601, a colon, then the signature
-    ID - see SURICATA ALERTS: ONE RULE PER SIGNATURE.)
+    ID - see SURICATA ALERTS: ONE RULE PER SIGNATURE. For sudo, SSH
+    logins and Windows logons dedup compares more than that; see WHAT
+    COUNTS AS A REPEAT.)
 
 Most operators tune dedup once, validate the ratio, and don't
 revisit. The default 240 has held up across approximately one
@@ -4514,6 +4777,7 @@ processing.max_batch_size
 
 processing.dedup_silence_seconds
   → Suppress duplicate rule+host alerts for this many seconds.
+  → See WHAT COUNTS AS A REPEAT for the rules where dedup compares more.
   → Default: 240 (4 minutes). Raise to reduce LLM call volume.
   → This is the primary volume control knob.
 
@@ -5530,10 +5794,10 @@ This prints the busiest minute in the last 7 days, counted from the
 "responded in" line every answered call writes (needs journal
 access — sudo, or the systemd-journal group):
 
-  journalctl -u jrsoctriage --since "7 days ago" -o short-iso | grep -F "responded in" | cut -c1-16 | uniq -c | sort -n | tail -1 | awk '{printf "busiest minute %s: %d LLM calls = %.2f calls/s\n", $2, $1, $1/60}'
+  journalctl -u jrsoctriage --since "7 days ago" -o short-iso | grep -F "responded in" | grep -vF "route=correlation" | cut -c1-16 | uniq -c | sort -n | tail -1 | awk '{printf "busiest minute %s: %d LLM calls = %.2f calls/s\n", $2, $1, $1/60}'
 
-That counts answered calls, so if alerts were already backing up in
-that minute the real demand was higher — size above it.
+That counts answered triage calls, so if alerts were already backing up
+in that minute the real demand was higher — size above it.
 
   Worked example, local card with cloud burst: the card handles the
   steady state (Max Workers 2–4, as for any local endpoint), and the
@@ -5544,6 +5808,48 @@ that minute the real demand was higher — size above it.
   max_concurrent is the burst capacity: 16. (The card's own share of
   the surge, about one call every few seconds, is small enough to
   leave out; leaving it out errs toward more capacity.)
+
+  Worked example, cloud only: with no fallback endpoint, burst shares
+  the cloud endpoint with the regular workers, so max_concurrent is the
+  TOTAL and burst gets what Max Workers leaves. In a December 2026
+  load test the peak was 650 triage calls a minute (10.8 a second) on
+  GPT-6 Luna with reasoning off:
+    10.8 × 3.9 × 1.05 × 1.30 = 57.5 → 58 in total
+  We ran it with 20 (4 workers + 16 burst), about a third of that.
+  At 2.5 s a call, 20 can answer 480 a minute; we measured about 470.
+  Alerts were up to 100 seconds late, the backlog cleared within two
+  minutes of the surge ending, and none were lost.
+
+  Too small for a surge means late verdicts: the backlog clears once
+  the surge is over. Too small for your AVERAGE load is different. Then
+  it never catches up: verdicts get later and later, and memory use
+  grows with the backlog, because no alert is dropped. Size for the
+  average first, then for the peak.
+
+SIZING CORRELATION:
+
+Correlation (1.2.2) is sized apart from triage, with the same formula
+and its own numbers:
+
+  max_concurrent of the endpoint it uses =
+      peak correlations per second × that endpoint's p95 for
+      correlation × 1.05 × 1.30, rounded up
+
+  Example, same test: 195 correlations in the busiest minute (3.25 a
+  second) on GPT-6 Luna with reasoning on, p95 21.1 s:
+    3.25 × 21.1 × 1.05 × 1.30 = 93.6 → 94
+
+  - There is no workers setting for it. Correlation threads come out of
+    the total worker ceiling (260) after Max Workers and burst, so a
+    large triage pool leaves less for correlation.
+  - On a cloud endpoint used only for correlation there is little reason
+    to set the limit low. An unused slot costs nothing.
+  - One local card doing both jobs: add correlation's time to the duty.
+    Duty = (triage calls per day × mean seconds + correlations per day
+    × mean seconds) / 86,400. A correlation takes several times as
+    long as a triage call.
+  - run_summary.py shows both sets of response times (see MEASURING
+    YOUR OWN RESPONSE TIMES).
 
 WHY HEADROOM IS DELIBERATE, NOT WASTE:
 
@@ -5572,12 +5878,27 @@ from our lab, not a promise. Measure your own:
   - Size workers from the p95. In a load test the p95 matters even
     more: one slow call is multiplied by every copy of it.
 
-Command (set N to the endpoint's name from config.json; it reads the
-"responded in" line written for every answered call, whatever the
-route; needs journal access — sudo, or the systemd-journal group):
+The quick way (1.2.2): run_summary.py, in the install folder, reads the
+service's log and prints verdicts, response times (mean, p50, p95, p99,
+max), output tokens and failures per endpoint, with triage and
+correlation apart. It changes nothing.
+
+  sudo python3 run_summary.py
+      since the last start
+  sudo python3 run_summary.py "2026-12-21 21:00"
+      from then until now
+  sudo python3 run_summary.py "2026-12-21 21:00" "2026-12-22 07:00"
+
+Times are local. It can only go back as far as your system journal does,
+and it says so when that is less than you asked for.
+
+By hand, for one endpoint's triage calls (set N to the endpoint's name
+from config.json; it reads the "responded in" line written for every
+answered call; needs journal access — sudo, or the systemd-journal
+group):
 
   N=Luna
-  journalctl -u jrsoctriage --since "24 hours ago" -o cat | grep -F "[$N] " | grep -oP 'responded in \K[\d.]+' | sort -n | awk 'function q(p, i){i=int(p*n+0.999999); if(i<1)i=1; if(i>n)i=n; return a[i]} {a[NR]=$1; s+=$1} END{n=NR; if(!n){print "no calls"; exit} m=s/n; printf "calls=%d mean=%.2fs p50=%.1f p95=%.1f p99=%.1f max=%.1f p95/mean=%.2f\n", n, m, q(.5), q(.95), q(.99), a[n], q(.95)/m}'
+  journalctl -u jrsoctriage --since "24 hours ago" -o cat | grep -F "[$N] " | grep -vF "route=correlation" | grep -oP 'responded in \K[\d.]+' | sort -n | awk 'function q(p, i){i=int(p*n+0.999999); if(i<1)i=1; if(i>n)i=n; return a[i]} {a[NR]=$1; s+=$1} END{n=NR; if(!n){print "no calls"; exit} m=s/n; printf "calls=%d mean=%.2fs p50=%.1f p95=%.1f p99=%.1f max=%.1f p95/mean=%.2f\n", n, m, q(.5), q(.95), q(.99), a[n], q(.95)/m}'
 
   Output: calls=… mean=…s p50=… p95=… p99=… max=… p95/mean=…
 
@@ -7108,6 +7429,10 @@ email.subject_prefix_notify
 email.subject_prefix_note
   → Subject line prefix for NOTE emails. Default: "[jrSOC NOTE]"
 
+Correlation emails (1.2.2): a group labelled SUSPICIOUS always goes to
+to_address, whatever its verdict and confidence. Other correlation
+emails follow the settings below. See ALERT CORRELATION.
+
 email.min_confidence_to_email
   → Minimum LLM confidence level to send a NOTIFY email.
   → "LOW" / "MEDIUM" / "HIGH". Default: "MEDIUM".
@@ -7152,6 +7477,8 @@ What gets shipped:
   - status fields for filtering (gl2_triage_complete, etc.)
   - gl2_llm_route (1.2): primary | failover | burst — how the
     verdict was obtained (see QUALITY OF SERVICE)
+  - correlation records (1.2.2), when correlation is on: records of
+    their own with gl2_corr_* fields (see ALERT CORRELATION)
 
 Time fields: the message timestamp is the Wazuh alert time, not the
 time the verdict was shipped, and wazuh_first_seen holds the raw

@@ -114,6 +114,9 @@ def build_gelf_message(alert, enrichment, baseline, llm_result=None,
         ),
         "_agent_host_desc":    enrichment.get("agent_host", "unknown"),
         "_dedup_key":          enrichment.get("dedup_key", "unknown"),
+        # The correlation group this alert was considered for. Whether it was
+        # used is stated only on the correlation record (gl2_corr_members).
+        "_gl2_corr_candidate": enrichment.get("corr_candidate"),
         # v1.2.1: Suricata signature ID (data.alert.signature_id). Every
         # Suricata alert shares Wazuh rule 86601, so this is the field to
         # group and search by signature. Absent (dropped as None) on
@@ -462,6 +465,45 @@ def ship_to_graylog(alert, enrichment, baseline, config,
         logger.error(f"Failed to ship: {enrichment.get('dedup_key', '?')}")
 
     return success
+
+
+# Lucene refuses a single value over 32,766 bytes, and with it the whole
+# message. A correlation prompt can be longer, so it ships in parts.
+_CORR_PROMPT_PART = 30000
+
+
+def ship_correlation(record, last_alert, host, config, prompt=None):
+    """Ship one correlation record (gl2_corr_* fields). Same input and identity
+    fields as an alert record; timestamp is the last member's Wazuh time.
+    No other gl2_* fields, so searches on gl2_llm_verdict and the rest stay triage only."""
+    out = config.get("output", {}).get("graylog", {})
+    if not out.get("enabled", False) or not out.get("host"):
+        return False
+    try:
+        ts = datetime.fromisoformat(str(last_alert.get("timestamp")).replace("+0000", "+00:00")).timestamp()
+    except ValueError:
+        ts = time.time()
+    dep = config.get("deployment", {})
+    label = (record.get("gl2_corr_relation") or record.get("gl2_corr_verdict") or "").replace("_", " ")
+    gelf = {
+        "version": "1.1", "host": host, "timestamp": ts,
+        "short_message": f"Correlation: {label} - {record.get('gl2_corr_count')} alerts on {host}",
+        "level": {"NOTIFY": 4, "NOTE": 5, "FAILED": 4}.get(record.get("gl2_corr_verdict"), 6),
+        "_gl2_corr_record": "true", "_canonical_hostname": host,
+        "_jrsoc_org": dep.get("org") or "N/A", "_jrsoc_security_domain": dep.get("security_domain") or "N/A",
+        "_last_shipped_at": datetime.now(timezone.utc).isoformat(),
+    }
+    gelf.update({"_" + k: v for k, v in record.items() if v not in (None, "")})
+    data = (prompt or "").encode("utf-8")
+    part = 0
+    while data:
+        cut = _CORR_PROMPT_PART
+        while cut < len(data) and data[cut] & 0xC0 == 0x80:     # not inside a character
+            cut -= 1
+        part += 1
+        gelf["_gl2_corr_prompt" if part == 1 else f"_gl2_corr_prompt_{part}"] = data[:cut].decode("utf-8")
+        data = data[cut:]
+    return send_gelf_udp(gelf, out["host"], out.get("port", 12201))
 
 
 # ---------------------------------------------------------------------------

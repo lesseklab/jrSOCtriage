@@ -348,6 +348,32 @@ PROCESSING, LLM & ETC. sub-tab (top to bottom):
                     how to size with it. Restart the pipeline after
                     changing these.
 
+  Alert correlation (1.2.2)
+                  - Looks at alerts on the same host together, in one
+                    extra LLM call. Off by default; it adds calls and
+                    cost. See running_instructions.txt, ALERT
+                    CORRELATION.
+
+                    Correlation window (seconds), Max alerts in
+                    correlation window (or Unlimited) and Minimum rule
+                    level decide which alerts form a group.
+                    Abridge alert JSON shortens the prompt.
+                    Total worker ceiling: Max Workers, burst and
+                    correlation together. Correlation gets what the
+                    first two leave; the card warns when that is
+                    nothing.
+
+                    + Add Correlation LLM: an endpoint used only for
+                    correlation. With one in place the button becomes
+                    + Add a backup correlation LLM; the cards are then
+                    marked "Tried first" and "Backup". The page can't
+                    swap them: to change the order, remove both and add
+                    them again, first one first.
+                    Longer timeout for correlation calls applies only
+                    when there is no correlation LLM.
+
+                    Restart the pipeline after changing these.
+
   LLM Endpoints   - Add, remove, enable/disable LLM endpoints.
                     Each endpoint has a type (Ollama, Gemini, OpenAI,
                     Anthropic, llamacpp), model string, and connection
@@ -867,7 +893,9 @@ Each rule entry has:
   Never Escalate    - Hard suppress. Alert is never sent to LLM.
                       Use sparingly - this creates a blind spot.
   Dedup Silence     - How long duplicate rule+host alerts are
-                      suppressed. Useful for storm rules.
+                      suppressed. Useful for storm rules. Empty =
+                      the global setting. (Before 1.2.2 the tab
+                      filled in 3600; check older rules.)
   Max Escalations   - Rate limit for this rule. Prevents flooding
                       during storms.
   Rate Limit Scope  - Host or global.
@@ -893,6 +921,13 @@ Each rule entry has:
 
 All rule-related notes are edited in the Rules tab. The Hosts tab
 manages host inventory only, not rule behavior.
+
+Correlation rules (1.2.2) - "+ Add Correlation Rule". Takes routine
+alerts out of correlation groups; their own triage is not affected.
+Separate rule IDs with commas, spaces or new lines. One ID: that rule
+never takes part. Two or more: they come out when at least two
+different ones are in the group. Hosts: leave empty for every host.
+See rules_instructions.txt.
 
 Save: "Save Rules" button at the bottom.
 Restart required.

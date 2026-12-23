@@ -81,6 +81,42 @@ source that keeps firing is triaged again once per window (per host and rule).
 
 ---
 
+### Can dedup hide a different event behind the same rule?
+
+Much less since 1.2.2. Some Wazuh rules cover many different events; every sudo
+command is rule 5402, for example. For sudo, SSH logins, Windows logons and
+Suricata alerts, dedup now also compares who, what or from where, so a second,
+different command gets its own triage. At most 5 different ones per rule and host
+do so in each window. Other rules still go by rule and host. See
+`running_instructions.txt` → WHAT COUNTS AS A REPEAT.
+
+---
+
+### Why did I get two emails about the same thing?
+
+One is for a single alert, the other for the group it was in. With alert
+correlation on, the group gets its own verdict and its own email. The
+group's subject has the word "Correlation" in it.
+
+---
+
+### Something happened on several machines. Why didn't correlation connect it?
+
+Correlation looks at one host at a time in this version. Each host's alerts are
+judged together, but nothing compares hosts with each other.
+
+---
+
+### I ran a suspicious script as a test. Why didn't jrSOCtriage say anything?
+
+Check first whether your sensors did. jrSOCtriage judges what they report: if
+nothing alerts, there is nothing to judge. Wazuh reports an SSH login, but by
+default not the commands run in that session. Then check your notes. If a site
+note says logins from your workstation are normal, a test from your workstation
+is normal too.
+
+---
+
 ### Why am I seeing ntopng errors — sometimes a red error saying ntopng didn't respond?
 
 Two different situations produce the identical message:

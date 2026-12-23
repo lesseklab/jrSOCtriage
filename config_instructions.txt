@@ -8,9 +8,9 @@ config.json directly is supported but bypasses the interface's defaults
 merging.
 
 After most config changes, the pipeline service must be restarted to pick
-up the changes. Hosts.json and rules.json are read dynamically and do not
-require restart. See running_instructions.txt for the full restart-required
-matrix.
+up the changes. The same goes for rules.json. Hosts.json is read
+dynamically and does not require a restart. See running_instructions.txt
+for the full restart-required matrix.
 
 Replace REPLACE_ME values before running.
 
@@ -153,8 +153,10 @@ dedup_silence_seconds
   or shipped; they are counted into the frequency baseline. Repeats do
   not extend the window. If the rule is still firing on that host after
   the window ends, the next alert is triaged as a new one. A per-rule
-  override can be set in rules.json. See "DEDUPLICATION" in
-  running_instructions.txt.
+  override can be set in rules.json. For sudo, SSH logins, Windows logons
+  and Suricata, dedup also compares who, what or from where (1.2.2), so
+  a different event is not taken for a repeat. See "WHAT COUNTS AS A
+  REPEAT" in running_instructions.txt.
 
 baseline_multiplier
   Multiplier over hourly average before flagging above-baseline in the
@@ -237,8 +239,8 @@ abuse_escalation_threshold
 
 always_include.networks
   CIDR ranges where any alert is always sent to the LLM regardless of
-  rule level. Add DMZ networks, internet-facing segments, or any
-  high-sensitivity subnets.
+  rule level, once it is past dedup. Add DMZ networks, internet-facing
+  segments, or any high-sensitivity subnets.
 
 always_include.hosts
   Specific canonical hostnames that always get LLM triage regardless of
@@ -488,6 +490,9 @@ llm.endpoints
                     anonymization.json) and restores the real names in
                     the answer. If anonymization fails, the cloud call
                     is refused rather than sent unanonymized.
+  correlation       (1.2.2) true makes this a correlation LLM: used only
+                    for alert correlation, never for triage. See ALERT
+                    CORRELATION.
   rr_fallback       (1.2) true keeps this endpoint out of the Round
                     Robin with Fallback rotation; it is used only when
                     the rotation fails. Ignored by the other
@@ -604,6 +609,57 @@ qos.burst_tiers
   Default: 1× → 1 worker, 2× → 3 workers, 3× → unlimited.
 
 ============================================================
+ALERT CORRELATION (1.2.2)
+============================================================
+
+Looks at alerts that arrive close together on one host as a group, in
+one extra LLM call. Off by default: it adds LLM calls and cost, and its
+prompts hold several alerts, so models with a small context window may
+have trouble with it. See ALERT CORRELATION in running_instructions.txt.
+Restart the pipeline after changing any of these.
+
+jrsoc_correlation.enabled
+  true turns correlation on. Default false. Needs llm.enabled.
+
+jrsoc_correlation.window_seconds
+  How long a group stays open, from its first alert. Default 60.
+
+jrsoc_correlation.max_alerts
+  Most alerts in one group, 2 or more. Default 4. The rest go into
+  another group. Use 2 on a card with little context to spare.
+
+jrsoc_correlation.max_alerts_unlimited
+  true removes that maximum. Default false.
+
+jrsoc_correlation.min_rule_level
+  Alerts below this level never join a group. Default 0: every alert,
+  including ones below filtering.min_rule_level. Raise it for fewer
+  calls.
+
+jrsoc_correlation.strip_redundant_fields
+  true (default) shortens the alert JSON in correlation prompts. Separate
+  from the triage setting under prompt_customization.
+
+jrsoc_correlation.max_total_workers
+  Max Workers, burst workers and correlation threads together. Default
+  260. Correlation gets what the first two leave; if nothing is left, it
+  doesn't run and the start-up log says so. 260 suits the standard Python
+  build on a fast core.
+
+jrsoc_correlation.extra_timeout
+  true gives correlation calls more time on the normal endpoints.
+  Default false. Not used when there is a correlation LLM, which has its
+  own timeout_seconds.
+
+jrsoc_correlation.extra_timeout_s
+  The extra seconds. Default 15.
+
+The correlation LLM and its backup are entries in llm.endpoints with
+"correlation": true. The one with the lower priority number is tried
+first. Such an endpoint is never used for triage. Which alerts to leave
+out is set in rules.json (correlation_rules, see rules_instructions.txt).
+
+============================================================
 EMAIL
 ============================================================
 
@@ -649,10 +705,14 @@ email.to_address
   Recipient for NOTIFY-grade alerts. Comma-separate for multiple
   recipients.
 
+  A correlation labelled SUSPICIOUS is always sent here, whatever its
+  verdict and confidence; the two minimums below don't apply to it
+  (1.2.2).
+
 email.note_address
   Recipient for NOTE-grade alerts. Set to a different address to
-  route notes to a separate inbox or ticketing system. Defaults to
-  to_address if blank.
+  route notes to a separate inbox or ticketing system. Blank = no NOTE
+  emails.
 
 email.subject_prefix_notify
   Email subject prefix for NOTIFY verdicts. Default: [jrSOC ALERT]

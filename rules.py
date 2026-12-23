@@ -194,6 +194,18 @@ def load_rules(config):
     return dict(rules)
 
 
+def load_correlation_rules(config):
+    """The correlation_rules list from rules.json ([] if none). Read once at
+    startup by correlation.Correlator; load_rules ignores it."""
+    path = config.get("paths", {}).get("rules_file", DEFAULT_RULES_PATH)
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []       # load_rules has already logged it
+    return (data.get("correlation_rules") or []) if isinstance(data, dict) else []
+
+
 # ---------------------------------------------------------------------------
 # Condition evaluator
 # ---------------------------------------------------------------------------

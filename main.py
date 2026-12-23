@@ -136,13 +136,18 @@ def process_alert(alert, config, hosts_data, conn, ntopng_session=None, rules=No
     except Exception as e:
         logger.warning(f"Could not set busy_timeout: {e}")
 
+    corr_ref = []   # this alert's correlation member, if it joined a group
     try:
         return _process_alert_inner(
             alert, config, hosts_data, thread_conn,
             ntopng_session=ntopng_session, rules=rules, db_lock=db_lock,
-            lag_state=lag_state, llm_route=llm_route,
+            lag_state=lag_state, llm_route=llm_route, corr_ref=corr_ref,
         )
     finally:
+        # Every way out that didn't report the member eligible - a gate, an
+        # error - means dropped, so its group never waits for nothing.
+        if corr_ref and corr_ref[0].result is None:
+            corr_ref[0].result = False
         try:
             thread_conn.close()
         except Exception as e:
@@ -151,7 +156,7 @@ def process_alert(alert, config, hosts_data, conn, ntopng_session=None, rules=No
 
 def _process_alert_inner(alert, config, hosts_data, thread_conn,
                          ntopng_session=None, rules=None, db_lock=None,
-                         lag_state=None, llm_route=None):
+                         lag_state=None, llm_route=None, corr_ref=None):
     """Inner pipeline - thread_conn lifecycle is owned by the caller."""
 
     from ingest import safe_get
@@ -159,7 +164,7 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     from database import record_alert, calculate_baseline
     from database import record_window_open, record_window_close
     from database import enqueue_window_close
-    from dedup import is_duplicate
+    from dedup import is_duplicate, corr_min_level, corr_add
     from graylog_fetch import search_graylog, format_logs_for_prompt, parse_alert_timestamp, effective_context_time
     from zeek_fetch import fetch_zeek_flows
     from prompt_builder import build_prompt
@@ -279,10 +284,15 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
     # lock-wait window would be missed. The de-phase sleep is placed INSIDE
     # the bracket so the injected wait is included in the worker's measured
     # dedup-stage presence (ENTRANCE only — never key anything on _exit/tail).
+    # Correlation: the level is already known, so the check costs a comparison
+    # outside the lock. None = correlation is off.
+    _corr_min = corr_min_level()
+    _corr_host = (enrichment.get("canonical_hostname")
+                  if _corr_min is not None and level >= _corr_min else None)
     _enter("dedup")
     try:
         _dephase(_dedup_jitter_ms)
-        _dedup = is_duplicate(dedup_key, silence_seconds)
+        _dedup = is_duplicate(dedup_key, silence_seconds, _corr_host, enrichment.get("dedup_detail"))
     finally:
         _exit("dedup")
 
@@ -305,6 +315,10 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
         result["dropped"] = True
         logger.debug(f"Dedup drop: {dedup_key}")
         return result
+
+    if _dedup.corr is not None and corr_ref is not None:
+        corr_ref.append(_dedup.corr)
+        enrichment["corr_candidate"] = _dedup.corr.group.id   # before the first ship
 
     # --- Step 2b: Post-dedup enrichment (survivors only, v1.2) ---
     # Everything that can wait on the network: internal-IP PTR, external-IP
@@ -571,6 +585,23 @@ def _process_alert_inner(alert, config, hosts_data, thread_conn,
             logger.debug(f"Rules engine escalate_if not met for {dedup_key}: {rule_decision['reason']}")
             return result
 
+    # Past every gate that can drop it: eligible for correlation, triaged or
+    # not. An alert below both levels that an override lifts into triage joins
+    # here. The result is one write of a final value; this thread doesn't
+    # change any of these objects afterwards.
+    if corr_ref is not None and _corr_min is not None:
+        if not corr_ref and _corr_host is None and level < min_level and escalation_reason:
+            _late = corr_add(enrichment.get("canonical_hostname", "unknown"))
+            if _late is not None:
+                corr_ref.append(_late)
+                enrichment["corr_candidate"] = _late.group.id
+        if corr_ref:
+            corr_ref[0].result = {
+                "alert": alert, "enrichment": enrichment, "baseline": baseline,
+                "graylog_logs": graylog_logs, "zeek_data": zeek_data, "ntopng_data": ntopng_data,
+                "escalation_reason": escalation_reason,
+            }
+
     if level < min_level and not escalation_reason:
         logger.debug(f"Below min level ({level} < {min_level}), skipping LLM: {dedup_key}")
         return result
@@ -748,7 +779,9 @@ def run(config_path="config.json"):
     from ingest import (load_config, load_hosts, load_roles, read_new_alerts,
                         read_alerts_batch, load_position, save_position)
     from database import get_connection
-    from dedup import prune_cache, flush_all_windows, snapshot_and_reset as dedup_snapshot_and_reset
+    from dedup import (prune_cache, flush_all_windows, take_detail_limited,
+                       snapshot_and_reset as dedup_snapshot_and_reset)
+    from enrich import set_site_networks
     from llm_caller import warmup_model
 
     # --- Setup logging ---
@@ -796,6 +829,7 @@ def run(config_path="config.json"):
         # underscore marks it as internal context, not part of the hosts list.
         if isinstance(hosts_data, dict):
             hosts_data["_roles"] = roles_data
+        set_site_networks(hosts_data)     # what counts as local, for dedup
     except FileNotFoundError as e:
         logger.error(f"Startup failed: {e}")
         sys.exit(1)
@@ -1879,6 +1913,11 @@ def run(config_path="config.json"):
         from database import start_db_writer
         start_db_writer(config)
 
+    from correlation import Correlator
+    from rules import load_correlation_rules
+    _correlator = Correlator(config, hosts_data, rules, load_correlation_rules(config))
+    _correlator.start()
+
     logger.info("Pipeline ready - entering main loop")
     logger.info("=" * 60)
 
@@ -2557,10 +2596,12 @@ def run(config_path="config.json"):
             now = time.time()
             elapsed_min = (now - last_stats_time) / 60.0
             llm_rpm = round(triaged_since_stats / elapsed_min, 1) if elapsed_min > 0 else 0.0
+            _limited = take_detail_limited()
             logger.info(
                 f"Stats | seen={total_seen} deduped={total_deduped} "
                 f"shipped={total_shipped} triaged={total_triaged} "
                 f"emailed={total_emailed} | llm_rpm={llm_rpm}"
+                + (f" | dedup_detail_limit={_limited}" if _limited else "")
             )
             last_stats_time = now
             triaged_since_stats = 0
@@ -2657,6 +2698,7 @@ def run(config_path="config.json"):
     # alert, then keeps pulling and processing queued alerts until
     # the queue is empty, then exits. This loop waits for
     # inflight_count to fall to 0 within the budget.
+    _correlator.stop()
     if _burst_ctl is not None:
         _burst_ctl.stop()  # burst workers exit; regular workers drain below
     _pool_shutdown(wait_s=0)  # signal shutdown but don't join yet — let workers drain naturally

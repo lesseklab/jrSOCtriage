@@ -148,6 +148,17 @@
       {"wait_multiplier": 3, "workers": 10, "unlimited": true}
     ]
   },
+  "jrsoc_correlation": {
+    "enabled": false,
+    "window_seconds": 60,
+    "max_alerts": 4,
+    "max_alerts_unlimited": false,
+    "min_rule_level": 0,
+    "strip_redundant_fields": true,
+    "max_total_workers": 260,
+    "extra_timeout": false,
+    "extra_timeout_s": 15
+  },
   "email": {
     "enabled": false,
     "smtp_host": "smtp.gmail.com",

@@ -5,7 +5,6 @@ Assembles the structured LLM triage prompt from all enrichment sources.
 Follows the Goldfish SOC template - stateless, single-shot, no memory.
 """
 
-import copy
 import json
 import logging
 from datetime import datetime, timezone
@@ -1235,7 +1234,7 @@ def _diff_change_summary(previous, current):
 
 def _strip_alert_for_prompt(alert):
     """
-    Return a deep copy of the alert with redundant or noise fields removed,
+    Return a copy of the alert with redundant or noise fields removed,
     leaving only what's not already represented in structured prompt blocks.
 
     Reduces prompt tokens without losing LLM-useful information. The
@@ -1246,11 +1245,18 @@ def _strip_alert_for_prompt(alert):
     Defensive: handles non-dict alert (returns unchanged), missing fields
     (no-op via .pop default), and non-dict rule/agent sub-blocks (left
     alone rather than mutated unsafely).
+
+    Only the dicts that lose keys are copied (top level, rule, agent). The
+    rest, data.* with its large event text included, is SHARED with the
+    original alert: never change anything nested in the result.
     """
     if not isinstance(alert, dict):
         return alert
 
-    cleaned = copy.deepcopy(alert)
+    cleaned = dict(alert)
+    for key in ("rule", "agent"):
+        if isinstance(cleaned.get(key), dict):
+            cleaned[key] = dict(cleaned[key])
 
     # Top-level redundant fields
     for key in _PROMPT_STRIP_TOP_LEVEL:
@@ -1292,47 +1298,59 @@ def _strip_alert_for_prompt(alert):
     return cleaned
 
 
-def build_prompt(alert, enrichment, baseline, hosts_data,
-                 graylog_logs=None, zeek_data=None, ntopng_data=None,
-                 config=None, escalation_reason=None, rules=None):
-    """
-    Assemble the full LLM triage prompt.
+# Task wording used by both the triage and the correlation prompt.
+_MISSING_INFO = (
+        "MISSING INFO: List critical gaps that would change the verdict. "
+        "If the verdict can be validated with simple checks, include 1-3 concise commands to confirm or rule it out or diagnose issue. "
+        "Include commands when they are directly relevant and reliable. "
+        "Where commands are not applicable, provide brief investigation steps appropriate to the platform. "
+        "Do not invent commands or tools. If none, state \"None.\"\n\n"
+)
+_VERDICT_DEFINITIONS = (
+        "- NOTIFY   : Requires immediate attention — something may be wrong, investigate now.\n"
+        "- NOTE     : No immediate action needed but worth tracking on a to-do list. "
+        "Use for: CVEs on non-internet-facing hosts, known scanners on internet-facing hosts, "
+        "low-CVSS vulnerabilities, recurring background patterns that should be addressed eventually.\n"
+        "- SUPPRESS : Confirmed noise, known benign activity, or expected behavior for this host "
+        "as documented in host inventory notes. No action needed now or ever.\n\n"
+)
+_EVALUATING = (
+        "- Identify the root cause where possible (e.g., application crash, "
+        "service restart, scheduled task, configuration change)\n"
+        "- Do not justify SUPPRESS solely with \"normal network activity\" — "
+        "explain WHY it is normal for this specific host and context\n"
+        "- If the root cause is unclear, flag it in MISSING INFO\n"
+)
 
-    Parameters:
-        alert       - raw Wazuh alert dict
-        enrichment  - enrichment dict from enrich_alert()
-        baseline    - baseline dict from calculate_baseline()
-        hosts_data  - loaded hosts.json
-        graylog_logs - formatted string from format_logs_for_prompt() or None
-        zeek_data   - dict from fetch_zeek_flows() or None
-        config      - config dict for window settings
 
-    Returns prompt string.
-    """
-    search_window = 0.5
-    if config:
-        search_window = config.get("sources", {}).get(
-            "graylog", {}).get("context_window_minutes", 0.5)
-
-    # Use canonical_hostname for the HOST LOGS / ZEEK FLOWS section headers,
-    # not agent.name. The Graylog query in graylog_fetch is keyed on
-    # canonical_hostname (see search_graylog), so the section header should
-    # describe what was actually queried. For Suricata alerts where
-    # agent.name is "wazuh.manager", the previous header said
-    # "HOST LOGS (wazuh.manager - ...)" which lied about the query subject —
-    # Graylog was actually queried for the canonical host (e.g., "dmz-web-01").
-    # Falls back to agent.name then "unknown" if canonical is somehow missing.
-    canonical_hostname = enrichment.get("canonical_hostname", "")
-    if canonical_hostname:
-        agent_name = canonical_hostname
-    else:
-        agent_name = safe_get(alert, "agent", "name", default="unknown")
-
-    ips = enrichment.get("ips", {})
-    has_ips = bool(ips.get("all"))
-
+def _closing_sections(prompt_cfg):
+    """Site guidance, network notes and the closing instruction."""
     sections = []
 
+    # Triage guidance from config
+    triage_lines = prompt_cfg.get("triage_guidance", [])
+    if triage_lines:
+        guidance = "\n".join(f"- {line}" for line in triage_lines)
+        sections.append(f"\nSITE-SPECIFIC TRIAGE GUIDANCE:\n{guidance}")
+
+    # Network notes from config
+    network_notes = prompt_cfg.get("network_notes", [])
+    if network_notes:
+        notes = "\n".join(f"- {line}" for line in network_notes)
+        sections.append(f"\nNETWORK NOTES:\n{notes}")
+
+    sections.append(
+        "\n"
+        "Do not provide recommendations, rule adjustments, or general security advice "
+        "unless the verdict is NOTIFY or NOTE. Output the structured format only. "
+        "Do not add any text outside the format."
+    )
+    return sections
+
+
+def _rule_context_sections(alert, enrichment, rules, canonical_hostname):
+    """RULE CONTEXT (the operator's rule and host notes), or []."""
+    sections = []
     # --- Rule context (note from rules.json if present) ---
     rule_id   = safe_get(alert, "rule", "id", default="")
     rule_desc = safe_get(alert, "rule", "description", default="")
@@ -1388,13 +1406,17 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
                 sections.append(f'Site-specific note: "{rule_note}"')
             if host_note:
                 sections.append(f'Host-specific note for {canonical_hostname}: "{host_note}"')
+    return sections
 
+
+def _shared_context_sections(hosts_data, prompt_cfg, enrichment, zeek_data):
+    """NETWORK CONTEXT, SENSOR CONTEXT and HOST INVENTORY."""
+    sections = []
     # --- Network context ---
     sections.append("NETWORK CONTEXT:")
     sections.append(build_network_context(hosts_data))
 
     # --- Sensor context - read from config ---
-    prompt_cfg = config.get("prompt_customization", {}) if config else {}
     sensor_lines = prompt_cfg.get("sensor_context", [
         "Suricata is running on a SPAN/mirror port",
         "SPAN sensors may generate TCP anomaly alerts due to packet capture artifacts",
@@ -1406,7 +1428,15 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
     # --- Host inventory - context-aware, only relevant hosts ---
     sections.append("\nHOST INVENTORY (alert-relevant hosts only):")
     sections.append(build_host_inventory(hosts_data, enrichment=enrichment, zeek_data=zeek_data))
+    return sections
 
+
+def _alert_sections(alert, enrichment, baseline, graylog_logs, zeek_data, ntopng_data,
+                    config, escalation_reason, agent_name, search_window, strip_enabled):
+    """Everything about one alert, from its summary to its ntopng flows. Used
+    for the triage prompt and for each member of a correlation prompt."""
+    has_ips = bool(enrichment.get("ips", {}).get("all"))
+    sections = []
     # --- Alert summary ---
     sections.append("\nALERT SUMMARY:")
     sections.append(build_alert_summary(alert, enrichment))
@@ -1421,7 +1451,6 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
     # depends on the stripped fields). The label changes to match what
     # is actually shipped — "ABRIDGED" when stripping is on, "FULL"
     # when it is off — so operators reading the prompt are not misled.
-    strip_enabled = bool(prompt_cfg.get("strip_redundant_fields", True))
     if strip_enabled:
         alert_for_prompt = _strip_alert_for_prompt(alert)
         sections.append("\nALERT ABRIDGED JSON:")
@@ -1549,6 +1578,55 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
     if ntopng_data:
         sections.append("\nNTOPNG ACTIVE FLOWS (current — not historical):")
         sections.append(ntopng_data)
+    return sections
+
+
+def build_prompt(alert, enrichment, baseline, hosts_data,
+                 graylog_logs=None, zeek_data=None, ntopng_data=None,
+                 config=None, escalation_reason=None, rules=None):
+    """
+    Assemble the full LLM triage prompt.
+
+    Parameters:
+        alert       - raw Wazuh alert dict
+        enrichment  - enrichment dict from enrich_alert()
+        baseline    - baseline dict from calculate_baseline()
+        hosts_data  - loaded hosts.json
+        graylog_logs - formatted string from format_logs_for_prompt() or None
+        zeek_data   - dict from fetch_zeek_flows() or None
+        config      - config dict for window settings
+
+    Returns prompt string.
+    """
+    search_window = 0.5
+    if config:
+        search_window = config.get("sources", {}).get(
+            "graylog", {}).get("context_window_minutes", 0.5)
+
+    # Use canonical_hostname for the HOST LOGS / ZEEK FLOWS section headers,
+    # not agent.name. The Graylog query in graylog_fetch is keyed on
+    # canonical_hostname (see search_graylog), so the section header should
+    # describe what was actually queried. For Suricata alerts where
+    # agent.name is "wazuh.manager", the previous header said
+    # "HOST LOGS (wazuh.manager - ...)" which lied about the query subject —
+    # Graylog was actually queried for the canonical host (e.g., "dmz-web-01").
+    # Falls back to agent.name then "unknown" if canonical is somehow missing.
+    canonical_hostname = enrichment.get("canonical_hostname", "")
+    if canonical_hostname:
+        agent_name = canonical_hostname
+    else:
+        agent_name = safe_get(alert, "agent", "name", default="unknown")
+
+    sections = []
+
+    sections += _rule_context_sections(alert, enrichment, rules, canonical_hostname)
+
+    prompt_cfg = config.get("prompt_customization", {}) if config else {}
+    sections += _shared_context_sections(hosts_data, prompt_cfg, enrichment, zeek_data)
+    sections += _alert_sections(
+        alert, enrichment, baseline, graylog_logs, zeek_data, ntopng_data, config,
+        escalation_reason, agent_name, search_window,
+        strip_enabled=bool(prompt_cfg.get("strip_redundant_fields", True)))
 
     # --- Task ---
     sections.append("\nTASK:")
@@ -1568,46 +1646,107 @@ def build_prompt(alert, enrichment, baseline, hosts_data,
         "CONFIDENCE: [HIGH / MEDIUM / LOW]\n"
         "SUMMARY: One sentence explanation of what happened.\n"
         "REASONING: 2-3 sentences max. Focus on why this is or is not actionable.\n"
-        "MISSING INFO: List critical gaps that would change the verdict. "
-        "If the verdict can be validated with simple checks, include 1-3 concise commands to confirm or rule it out or diagnose issue. "
-        "Include commands when they are directly relevant and reliable. "
-        "Where commands are not applicable, provide brief investigation steps appropriate to the platform. "
-        "Do not invent commands or tools. If none, state \"None.\"\n\n"
+        + _MISSING_INFO +
         "VERDICT definitions:\n"
-        "- NOTIFY   : Requires immediate attention — something may be wrong, investigate now.\n"
-        "- NOTE     : No immediate action needed but worth tracking on a to-do list. "
-        "Use for: CVEs on non-internet-facing hosts, known scanners on internet-facing hosts, "
-        "low-CVSS vulnerabilities, recurring background patterns that should be addressed eventually.\n"
-        "- SUPPRESS : Confirmed noise, known benign activity, or expected behavior for this host "
-        "as documented in host inventory notes. No action needed now or ever.\n\n"
+        + _VERDICT_DEFINITIONS +
         "When evaluating alerts:\n"
-        "- Identify the root cause where possible (e.g., application crash, "
-        "service restart, scheduled task, configuration change)\n"
-        "- Do not justify SUPPRESS solely with \"normal network activity\" — "
-        "explain WHY it is normal for this specific host and context\n"
-        "- If the root cause is unclear, flag it in MISSING INFO\n"
-        + baseline_bullets
+        + _EVALUATING + baseline_bullets
     )
 
-    # Triage guidance from config
-    triage_lines = prompt_cfg.get("triage_guidance", [])
-    if triage_lines:
-        guidance = "\n".join(f"- {line}" for line in triage_lines)
-        sections.append(f"\nSITE-SPECIFIC TRIAGE GUIDANCE:\n{guidance}")
+    sections += _closing_sections(prompt_cfg)
 
-    # Network notes from config
-    network_notes = prompt_cfg.get("network_notes", [])
-    if network_notes:
-        notes = "\n".join(f"- {line}" for line in network_notes)
-        sections.append(f"\nNETWORK NOTES:\n{notes}")
+    return "\n".join(sections)
 
+
+# ---------------------------------------------------------------------------
+# Correlation prompt (correlation.py; wording agreed in v1.2-correlation.md)
+# ---------------------------------------------------------------------------
+
+_CORRELATION_TASK = (
+    "The alerts above fired on the same host within a short window. Decide whether they are connected, "
+    "and whether, taken together, they need attention. Timing alone is not evidence of a connection, and "
+    "it is not evidence against one. Decide from the content of the alerts and their context. "
+    "Your output must follow this exact format:\n\n"
+    "RELATIONSHIP: [UNRELATED / SAME ACTIVITY BENIGN / SAME ACTIVITY SUSPICIOUS / RELATED BENIGN / "
+    "RELATED SUSPICIOUS / INSUFFICIENT EVIDENCE]\n"
+    "LINKED ALERTS: The alert numbers the relationship covers, e.g. \"1, 3\". "
+    "If UNRELATED or INSUFFICIENT EVIDENCE, state \"None.\"\n"
+    "OTHER RELATIONSHIPS: Any other relationship among the alerts, one per line as \"LABEL: alert numbers\", "
+    "e.g. \"SAME ACTIVITY BENIGN: 1, 2\". If none, state \"None.\"\n"
+    "VERDICT: [NOTIFY / NOTE / SUPPRESS]\n"
+    "CONFIDENCE: [HIGH / MEDIUM / LOW]\n"
+    "SUMMARY: One sentence explanation of what happened across these alerts.\n"
+    "REASONING: 2-4 sentences max. Name the evidence that connects the alerts or keeps them apart, "
+    "and why the group is or is not actionable.\n"
+)
+_CORRELATION_DEFINITIONS = (
+    "RELATIONSHIP definitions:\n"
+    "- UNRELATED: The alerts have separate causes that do not connect.\n"
+    "- SAME ACTIVITY BENIGN: One action or process caused all the linked alerts, "
+    "and a legitimate explanation is the most likely one.\n"
+    "- SAME ACTIVITY SUSPICIOUS: One action or process caused all the linked alerts, "
+    "and a malicious or unauthorized explanation is the most likely one.\n"
+    "- RELATED BENIGN: Separate actions that connect, and a legitimate explanation is the most likely one.\n"
+    "- RELATED SUSPICIOUS: Separate actions that connect, "
+    "and a malicious or unauthorized explanation is the most likely one.\n"
+    "- INSUFFICIENT EVIDENCE: The alerts and their context do not show whether they are connected.\n\n"
+    "If only some of the alerts connect, choose the relationship for those alerts and list them in LINKED ALERTS.\n"
+    "If the alerts form more than one relationship, report the one that most needs attention in RELATIONSHIP "
+    "and LINKED ALERTS, and list the others in OTHER RELATIONSHIPS.\n"
+    "If the evidence fits both a legitimate and a malicious explanation, decide which is more likely from the "
+    "evidence, say why in REASONING, and set CONFIDENCE to match.\n"
+    "Decide the relationship first, then the verdict. The relationship says only whether the alerts connect. "
+    "Harmless alerts can be UNRELATED or INSUFFICIENT EVIDENCE and still be SUPPRESS.\n\n"
+    "VERDICT definitions (for the group taken together, not for any single alert):\n"
+)
+_CORRELATION_EVALUATING = (
+    "- Connect alerts only through something specific they share in their content — the same logon ID, process, "
+    "session, file, or source or destination address — or one alert's activity clearly leading to the next. "
+    "The same user counts only when that account is not constantly active on the host, as machine and service "
+    "accounts are. When alerts carry a logon ID, session ID or process ID, compare them and say whether they "
+    "match. Different IDs mean separate sessions or processes. Name what they share and what differs.\n"
+    "- Each alert has its own context window, and the windows can overlap, so the same log line can appear under "
+    "more than one alert. Use timestamps before treating a repeated line as repeated activity.\n"
+)
+
+
+def build_correlation_prompt(members, host, hosts_data, config, rules=None, strip=True):
+    """
+    One prompt for a group of alerts on one host. members: the context dicts
+    main.py collected for each alert, in Wazuh-time order. The shared context
+    comes once, then each alert with the same sections its triage prompt has.
+    Nothing from any triage result is passed in or mentioned.
+    """
+    prompt_cfg = config.get("prompt_customization", {})
+    search_window = config.get("sources", {}).get("graylog", {}).get("context_window_minutes", 0.5)
+
+    # The hosts involved in any of the alerts.
+    def ips(kind):
+        return [ip for m in members for ip in m["enrichment"].get("ips", {}).get(kind, [])]
+    together = {
+        "canonical_hostname": host,
+        "ips": {"internal": ips("internal"), "external": ips("external")},
+        "internal_context": [c for m in members for c in m["enrichment"].get("internal_context", [])],
+    }
+    zeek = {kind: [row for m in members for row in (m["zeek_data"] or {}).get(kind, [])]
+            for kind in ("conn", "dns", "ntlm")}
+
+    sections = _shared_context_sections(hosts_data, prompt_cfg, together, zeek)
+    times = [str(safe_get(m["alert"], "timestamp")) for m in members]
+    sections.append(f"\nCORRELATION GROUP:\n- Host: {host}\n- Alerts: {len(members)}\n"
+                    f"- First: {times[0]}\n- Last: {times[-1]}")
+    for n, m in enumerate(members, 1):
+        sections.append(f"\n===== ALERT {n} of {len(members)} =====")
+        sections += _rule_context_sections(m["alert"], m["enrichment"], rules, host)
+        sections += _alert_sections(m["alert"], m["enrichment"], m["baseline"], m["graylog_logs"], m["zeek_data"],
+                                    m["ntopng_data"], config, m["escalation_reason"], host, search_window,
+                                    strip_enabled=strip)
+    sections.append("\n===== END OF ALERTS =====\n\nTASK:")
     sections.append(
-        "\n"
-        "Do not provide recommendations, rule adjustments, or general security advice "
-        "unless the verdict is NOTIFY or NOTE. Output the structured format only. "
-        "Do not add any text outside the format."
-    )
-
+        _CORRELATION_TASK + _MISSING_INFO + _CORRELATION_DEFINITIONS + _VERDICT_DEFINITIONS
+        + "When evaluating alerts:\n" + _EVALUATING + _CORRELATION_EVALUATING
+        + "".join(f"- {line}\n" for line in _BASELINE_TRIAGE_GUIDANCE))
+    sections += _closing_sections(prompt_cfg)
     return "\n".join(sections)
 
 

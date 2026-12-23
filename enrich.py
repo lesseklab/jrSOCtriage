@@ -5,6 +5,7 @@ Extracts IPs from alerts, classifies internal vs external,
 looks up hosts and network segments, enriches external IPs.
 """
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -375,6 +376,79 @@ def is_private(ip_str):
         return any(addr in net for net in PRIVATE_NETWORKS)
     except ValueError:
         return True  # unparseable = treat as internal, don't enrich
+
+
+# The operator's own networks (the network map, hosts.json "networks"), set once
+# at startup before any worker runs and never changed after: a plain read.
+_site_networks = ()
+
+
+def set_site_networks(hosts_data):
+    """Take the network map's CIDRs. A bad entry is logged and skipped."""
+    global _site_networks
+    nets = []
+    for n in (hosts_data or {}).get("networks", []) or []:
+        cidr = n.get("cidr") if isinstance(n, dict) else None
+        try:
+            nets.append(ipaddress.ip_network(str(cidr).strip(), strict=False))
+        except ValueError:
+            logger.warning(f"Network map: {cidr!r} is not a valid network, ignored")
+    # 0.0.0.0/0 or ::/0 would make every address local.
+    _site_networks = tuple(n for n in nets if n.prefixlen > 0)
+
+
+def is_external(ip_str):
+    """True for a public address that is not in the operator's network map."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    if addr.is_multicast or addr.is_unspecified or addr.is_reserved:
+        return False
+    return not (any(addr in n for n in PRIVATE_NETWORKS) or any(addr in n for n in _site_networks))
+
+
+_BUILTIN_ACCOUNTS = frozenset(("", "-", "system", "local service", "network service", "anonymous logon"))
+
+
+def _dedup_detail(alert, rule_id, sid):
+    """
+    What makes this alert different from others with the same rule and host, for
+    the rules where one Wazuh rule covers very different events; None for the
+    rest, which dedup by rule + host alone. Runs on EVERY alert before dedup:
+    local reads only. A hash, because it can be long and a command can hold a
+    password: this is never logged or shipped.
+      5402, 5407 (sudo)    the user, the account it runs as, and the command
+      5715, 17101 (SSH)    the user and the source address, when it has one: the
+                           PAM line of the same login has none and says less
+      Suricata             the external address(es); local traffic: None
+      60106 (logon)        the account, when it is a person's
+    """
+    data = alert.get("data")
+    if not isinstance(data, dict):
+        return None
+    if sid is not None:
+        out = [ip for ip in (data.get("src_ip"), data.get("dest_ip")) if isinstance(ip, str) and is_external(ip)]
+        detail = "|".join(out)
+    elif rule_id in ("5402", "5407"):     # to root; to any other account
+        command = data.get("command")
+        detail = f"{data.get('srcuser')}|{data.get('dstuser')}|{command}" if command else ""
+    elif rule_id in ("5715", "17101"):    # SSH login; the same outside business hours
+        ip = data.get("srcip")
+        detail = f"{str(data.get('dstuser') or data.get('srcuser') or '').lower()}|{ip}" if ip else ""
+    elif rule_id == "60106":
+        win = data.get("win")
+        event = win.get("eventdata") if isinstance(win, dict) else None
+        name = event.get("targetUserName") if isinstance(event, dict) else None
+        # 4624 writes "Administrator", 4769 "Administrator@DOMAIN": same account.
+        user = str(name or "").split("@", 1)[0].strip().lower()
+        if user.endswith("$") or user in _BUILTIN_ACCOUNTS or user.startswith(("dwm-", "umfd-")):
+            return None
+        detail = user
+    else:
+        return None
+    return hashlib.blake2b(detail.encode("utf-8", "replace"), digest_size=8).hexdigest() if detail else None
 
 
 def is_valid_ip(ip_str):
@@ -2213,6 +2287,8 @@ def enrich_pre_dedup(alert, config, hosts_data):
     rule_key = f"{rule_id}:{sid}" if sid is not None else str(rule_id)
     enrichment["rule_key"] = rule_key
     enrichment["dedup_key"] = f"{rule_key}|{canonical_hostname}"
+    # Used by dedup only. dedup_key stays rule|host everywhere it is seen.
+    enrichment["dedup_detail"] = _dedup_detail(alert, str(rule_id), sid)
 
     # Read by main.py before dedup (per-rule silence override). Set again,
     # to the same value, with the other flat fields in enrich_post_dedup.

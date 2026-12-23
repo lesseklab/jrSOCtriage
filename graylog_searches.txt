@@ -315,6 +315,59 @@ NOTE verdicts by signature (find candidates for a rule note):
   (then Show top values on suricata_signature)
 
 ============================================================
+CORRELATION SEARCHES (v1.2.2)
+============================================================
+
+Correlation records are separate records. They use gl2_corr_* fields and
+none of the gl2_llm_* fields, so EVERY SEARCH ON gl2_llm_verdict OR
+gl2_triage_complete SHOWS TRIAGE ONLY. If you have Graylog alerts or
+dashboards on those, add gl2_corr_verdict to see correlation too.
+
+All correlation records:
+  gl2_corr_record:"true"
+
+Correlations that need a look:
+  gl2_corr_verdict:(NOTE OR NOTIFY)
+
+Labelled suspicious, whatever the verdict (these are always emailed):
+  gl2_corr_relation:(RELATED_SUSPICIOUS OR SAME_ACTIVITY_SUSPICIOUS)
+
+Correlations that got no usable answer:
+  gl2_corr_verdict:FAILED
+
+Triage and correlation together:
+  gl2_llm_verdict:(NOTE OR NOTIFY) OR gl2_corr_verdict:(NOTE OR NOTIFY)
+
+One correlation, by the ID in its email:
+  gl2_corr_id:CORRELATION_ID
+
+The alerts it looked at:
+  gl2_corr_candidate:CORRELATION_ID
+  (Alerts taken out by a correlation rule carry it too. gl2_corr_members
+  has the ones that were used.)
+
+Which pairs come back most (candidates for a correlation rule): search
+  gl2_corr_record:"true" AND gl2_corr_verdict:SUPPRESS
+then use Show top values on gl2_corr_rules.
+
+Fields on a correlation record:
+  gl2_corr_verdict, gl2_corr_confidence    NOTIFY / NOTE / SUPPRESS /
+                                           FAILED, and how sure
+  gl2_corr_relation                        the label, with underscores
+  gl2_corr_summary, gl2_corr_reasoning, gl2_corr_missing
+  gl2_corr_count                           alerts in the group
+  gl2_corr_members                         their wazuh_alert_id values
+  gl2_corr_linked                          the ones the label is about
+  gl2_corr_other                           other relationships, as text
+  gl2_corr_rules                           rule IDs, in time order
+  gl2_corr_endpoint, gl2_corr_model
+  gl2_corr_process_time_s                  from group closed to result
+  gl2_corr_prompt                          the prompt; long ones go on
+                                           in gl2_corr_prompt_2 and up
+On alert records:
+  gl2_corr_candidate                       the group it was considered for
+
+============================================================
 MITRE ATT&CK SEARCHES
 ============================================================
 
@@ -407,6 +460,10 @@ Consider saving these as named searches in Graylog for quick access:
                      Columns: timestamp, source, gl2_llm_confidence,
                      gl2_llm_summary, gl2_llm_reasoning
                      Check periodically instead of using email for NOTEs
+
+"Correlations"       gl2_corr_verdict:(NOTE OR NOTIFY)
+                     Columns: timestamp, source, gl2_corr_verdict,
+                     gl2_corr_relation, gl2_corr_summary, gl2_corr_rules
 
 "External Threats"   _exists_:gl2_src_country AND gl2_triage_complete:"true"
                      Columns: timestamp, source, gl2_src_rdns,

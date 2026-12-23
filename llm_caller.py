@@ -561,6 +561,62 @@ def _order_burst(endpoints, targets):
 # Endpoint helpers
 # ---------------------------------------------------------------------------
 
+def get_correlation_endpoints(config):
+    """The enabled correlation LLM(s), or [] when correlation uses the normal
+    endpoints."""
+    eps = [e for e in (config.get("llm") or {}).get("endpoints") or []
+           if e.get("enabled", True) and e.get("correlation") is True]
+    return sorted(eps, key=lambda e: e.get("priority", 99))
+
+
+def _correlation_extra_seconds(config):
+    """Extra timeout for correlation calls on the normal endpoints. A
+    correlation LLM uses the timeout on its own card."""
+    c = config.get("jrsoc_correlation")
+    if not isinstance(c, dict) or c.get("extra_timeout") is not True or get_correlation_endpoints(config):
+        return 0
+    try:
+        return max(0, int(c.get("extra_timeout_s", 15)))
+    except (TypeError, ValueError):
+        return 0
+
+
+# Local endpoints on one server share one slot, so a call waits here, outside
+# its timeout, instead of inside the server. endpoint name -> (slot key, size);
+# built once at startup by init_local_slots, read-only afterwards.
+_local_slots = {}
+
+
+def init_local_slots(config):
+    global _local_slots
+    from urllib.parse import urlsplit
+    servers = {}
+    for e in (config.get("llm") or {}).get("endpoints") or []:
+        if not e.get("enabled", True) or not _is_local(e):
+            continue
+        try:
+            u = urlsplit(e.get("url", ""))
+            key = f"{u.hostname}:{u.port or (443 if u.scheme == 'https' else 80)}"
+        except ValueError:
+            continue
+        if u.hostname:
+            servers.setdefault(key, []).append(e)
+    slots = {}
+    for key, eps in servers.items():
+        if len(eps) < 2:
+            continue
+        sizes = {e.get("name"): endpoint_max_concurrent(e) for e in eps}
+        size = min(sizes.values())
+        if len(set(sizes.values())) > 1:
+            logger.warning(f"Endpoints {', '.join(f'{n} (max_concurrent {v})' for n, v in sizes.items())} share "
+                           f"the server {key}; using {size} for all of them.")
+        else:
+            logger.info(f"Endpoints {', '.join(sizes)} share the server {key}: {size} call(s) at a time between them")
+        for n in sizes:
+            slots[n] = ("local:" + key, size)
+    _local_slots = slots
+
+
 def get_endpoints(config):
     """
     Return ordered list of endpoint configs from config.llm.
@@ -578,7 +634,10 @@ def get_endpoints(config):
 
     # New multi-endpoint format
     if "endpoints" in llm_cfg:
-        endpoints = [e for e in llm_cfg["endpoints"] if e.get("enabled", True)]
+        # A correlation LLM is never a triage endpoint: leaving it out here
+        # keeps it out of triage, failover, round robin and burst alike.
+        endpoints = [e for e in llm_cfg["endpoints"]
+                     if e.get("enabled", True) and e.get("correlation") is not True]
         if not endpoints:
             logger.warning("All LLM endpoints are disabled")
         return sorted(endpoints, key=lambda e: e.get("priority", 99))
@@ -620,7 +679,7 @@ def _call_endpoint(prompt, endpoint_cfg, config=None):
     # be a double-release, corrupting the semaphore counter and eventually
     # allowing unbounded concurrency. The inner's finally is the sole owner
     # of the release.
-    semaphore = _get_semaphore(name, max_concurrent)
+    semaphore = _get_semaphore(*_local_slots.get(name, (name, max_concurrent)))
     semaphore.acquire()
     try:
         return _call_endpoint_inner(prompt, endpoint_cfg, config, semaphore, name, model,
@@ -1022,13 +1081,15 @@ def warmup_model(config):
     For cloud endpoints (Gemini/OpenAI): no warmup needed.
     Returns True if at least one endpoint is ready.
     """
+    init_local_slots(config)
     endpoints = get_endpoints(config)
     if not endpoints:
         logger.error("No LLM endpoints configured")
         return False
 
     any_ready = False
-    for ep in endpoints:
+    for ep in endpoints + (get_correlation_endpoints(config)
+                           if (config.get("jrsoc_correlation") or {}).get("enabled") is True else []):
         name       = ep.get("name", "unknown")
         ep_type    = ep.get("type", "ollama").lower()
         model      = ep.get("model", "gemma4:26b")
@@ -1041,7 +1102,7 @@ def warmup_model(config):
             logger.info(f"[{name}] Cloud endpoint — no warmup needed")
             _log_thinking_setting(name, ep_type, model, ep)
             print(f"[OK] {name} ready (cloud)")
-            any_ready = True
+            any_ready = any_ready or ep.get("correlation") is not True
             continue
 
         logger.info(f"Warming up [{name}] {model} ...")
@@ -1077,7 +1138,8 @@ def warmup_model(config):
             if resp.status_code == 200:
                 logger.info(f"[{name}] Ready")
                 print(f"[OK] {name} ready")
-                any_ready = True
+                # A correlation LLM alone can't triage.
+                any_ready = any_ready or ep.get("correlation") is not True
             else:
                 logger.warning(f"[{name}] Warmup HTTP {resp.status_code}")
                 print(f"[!!] {name} warmup failed (HTTP {resp.status_code})")
@@ -1109,7 +1171,8 @@ def call_llm(prompt, config, raw_config=None, rule_level=None, route=None, info=
     each endpoint's timeout. Callers that don't pass it get normal timeouts.
     route (v1.2, optional): "burst" sends the call to the burst targets
     first (see burst_targets / _order_burst). Anything else is normal
-    routing.
+    routing. "correlation" tries the correlation LLM first, then the normal
+    endpoints in priority order (never the round-robin pointer or its lock).
     info (v1.2, optional): a dict the caller passes in; call_llm fills
     info["route"] = "primary" | "failover" | "burst" (gl2_llm_route) and,
     for burst calls, info["rate_limited"] = True when a call saw HTTP 429.
@@ -1131,6 +1194,9 @@ def call_llm(prompt, config, raw_config=None, rule_level=None, route=None, info=
         return None, None, None, False, None
 
     endpoints = get_endpoints(config)
+    is_corr = (route == "correlation")
+    if is_corr:
+        endpoints = get_correlation_endpoints(config) + endpoints
     if not endpoints:
         logger.error("No LLM endpoints configured")
         return _synthesize_failure(
@@ -1153,12 +1219,15 @@ def call_llm(prompt, config, raw_config=None, rule_level=None, route=None, info=
         targets, _ = burst_targets(config)
         ordered = _order_burst(endpoints, targets) if targets else _order_endpoints(endpoints, strategy)
         _tls.saw_429 = False
+    elif is_corr:
+        ordered = endpoints
     else:
         ordered = _order_endpoints(endpoints, strategy)
     if info is not None:
-        info["route"] = "burst" if is_burst else "primary"
+        info["route"] = "burst" if is_burst else "correlation" if is_corr else "primary"
 
-    extra_timeout = _high_severity_extra_seconds(config, rule_level)
+    extra_timeout = (_correlation_extra_seconds(config) if is_corr
+                     else _high_severity_extra_seconds(config, rule_level))
     # No per-alert log line for the extension: a logging call takes the
     # handler lock, and this path must not add a lock entrance per alert
     # (GIL convoy rule). A timeout still logs "Timed out after Ns" with the
@@ -1190,12 +1259,13 @@ def call_llm(prompt, config, raw_config=None, rule_level=None, route=None, info=
             except (TypeError, ValueError):
                 base_timeout = 60
             ep_call["timeout_seconds"] = base_timeout + extra_timeout
-        _tls.route = "burst" if is_burst else ("primary" if ep is ordered[0] else "failover")
+        _tls.route = ("burst" if is_burst else "correlation" if is_corr
+                      else "primary" if ep is ordered[0] else "failover")
         response_text, ep_name, model, anonymized, anon_prompt = _call_endpoint(prompt, ep_call, config=raw_config)
         if is_burst and info is not None and getattr(_tls, "saw_429", False):
             info["rate_limited"] = True
         if response_text:
-            if info is not None and not is_burst and ep is not ordered[0]:
+            if info is not None and not is_burst and not is_corr and ep is not ordered[0]:
                 info["route"] = "failover"
             return response_text, ep_name, model, anonymized, anon_prompt
         # Read the structured failure reason recorded by _call_endpoint.

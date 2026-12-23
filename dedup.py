@@ -14,6 +14,7 @@ will grow for the life of the process.
 import logging
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,40 @@ def snapshot_and_reset(n_new_ingest):
 _dedup_cache = {}
 _lock = threading.Lock()
 
+# Details (enrich._dedup_detail): for a few rules, an alert that differs in what
+# matters (another sudo command, external address or person) gets a window of its
+# own, cached as dedup_key + _SEP + detail. At most DETAIL_LIMIT of them can be
+# open per dedup_key; past that, alerts share the plain rule|host window, so a
+# flood of different values can't become a flood of LLM calls. Callers only ever
+# get the plain dedup_key back.
+DETAIL_LIMIT = 5
+_SEP = "\x1f"
+_details = {}           # dedup_key -> {detail: window start}   (under _lock)
+_detail_limited = 0     # alerts past the limit since last asked (under _lock)
+
+
+def take_detail_limited():
+    """How many alerts went past DETAIL_LIMIT since the last call."""
+    global _detail_limited
+    with _lock:
+        n, _detail_limited = _detail_limited, 0
+        return n
+
+
+def _detail_key(dedup_key, detail, silence_seconds, now):
+    """The cache key for an alert with a detail. Call with _lock held."""
+    global _detail_limited
+    live = _details.setdefault(dedup_key, {})
+    start = live.get(detail)
+    if start is None or now - start >= silence_seconds:
+        for d in [d for d, t in live.items() if now - t >= silence_seconds]:
+            del live[d]
+        if len(live) >= DETAIL_LIMIT:
+            _detail_limited += 1
+            return dedup_key
+        live[detail] = now
+    return dedup_key + _SEP + detail
+
 
 # Returned by is_duplicate. `.is_dup` is the original boolean (True = drop).
 # The close_* fields are populated ONLY when this call re-anchored an expired
@@ -185,7 +220,9 @@ from collections import namedtuple
 
 DedupResult = namedtuple(
     "DedupResult",
-    ["is_dup", "open_window_ts", "close_dedup_key", "close_window_ts", "close_count"],
+    ["is_dup", "open_window_ts", "close_dedup_key", "close_window_ts", "close_count",
+     "corr"],  # corr: this alert's CorrMember when it joined a correlation group
+    defaults=(None,),
 )
 
 # Convenience constructors keep the hot path readable.
@@ -196,14 +233,122 @@ DedupResult = namedtuple(
 def _dup_no_close():
     return DedupResult(True, None, None, None, None)
 
-def _pass_no_close(open_window_ts):
-    return DedupResult(False, open_window_ts, None, None, None)
+def _pass_no_close(open_window_ts, corr=None):
+    return DedupResult(False, open_window_ts, None, None, None, corr)
 
-def _pass_with_close(open_window_ts, key, window_ts, count):
-    return DedupResult(False, open_window_ts, key, window_ts, count)
+def _pass_with_close(open_window_ts, key, window_ts, count, corr=None):
+    return DedupResult(False, open_window_ts, key, window_ts, count, corr)
 
 
-def is_duplicate(dedup_key, silence_seconds):
+# ---------------------------------------------------------------------------
+# Correlation groups (correlation.py; design v1.2-correlation.md)
+#
+# An alert joins its host's open group on the PASS path of is_duplicate, under
+# the _lock already held there: one dict lookup and an append (plus an append
+# to _corr_due when it opens the group). Duplicates and correlation-off runs
+# do nothing here. The window is fixed from the first alert, so groups fall due
+# in the order they open and a plain deque is enough. The correlator thread
+# collects closed groups with corr_collect, at most once a second.
+# ---------------------------------------------------------------------------
+
+class CorrMember:
+    """One alert in a group. `result` is written once, by the alert's own
+    worker: a dict of its context (eligible) or False (dropped). None = not
+    decided yet."""
+    __slots__ = ("group", "result")
+
+    def __init__(self, group):
+        self.group = group
+        self.result = None
+
+
+class CorrGroup:
+    __slots__ = ("id", "host", "due", "members", "closed_at")
+
+    def __init__(self, gid, host, due):
+        self.id, self.host, self.due = gid, host, due
+        self.members = []
+        self.closed_at = None
+
+
+_corr_cfg = None        # (window_s, cap, min_level), or None = off; swapped whole
+_corr_open = {}         # host -> its one open group      (under _lock)
+_corr_due = deque()     # every group, in the order opened (under _lock)
+_corr_ready = deque()   # groups that closed before their time ran out: full
+_corr_seq = 0           # (under _lock)
+
+
+def corr_configure(window_s, cap=0, min_level=0):
+    """Turn grouping on, or off with None. Called at startup and shutdown."""
+    global _corr_cfg
+    _corr_cfg = None if window_s is None else (window_s, cap, min_level)
+
+
+def corr_min_level():
+    """The correlation minimum rule level, or None when correlation is off."""
+    cfg = _corr_cfg
+    return None if cfg is None else cfg[2]
+
+
+def _corr_join(host, now):
+    """Caller holds _lock."""
+    global _corr_seq
+    cfg = _corr_cfg
+    if cfg is None:
+        return None
+    window_s, cap, _ = cfg
+    g = _corr_open.get(host)
+    if g is not None and now > g.due + 2.0:
+        # The correlator is late collecting it: close it here, never let a
+        # group run past its window.
+        g.closed_at = g.due
+        _corr_ready.append(g)
+        g = None
+    if g is None:
+        _corr_seq += 1
+        g = CorrGroup(f"{int(now * 1000):x}{_corr_seq & 0xfff:03x}", host, now + window_s)
+        _corr_open[host] = g
+        _corr_due.append(g)
+    m = CorrMember(g)
+    g.members.append(m)
+    if cap and len(g.members) >= cap:
+        g.closed_at = now
+        _corr_ready.append(g)
+        del _corr_open[host]
+    return m
+
+
+def corr_add(host):
+    """Add an alert that dedup let pass without joining (below the correlation
+    level) but an override lifted into triage. Rare."""
+    with _lock:
+        return _corr_join(host, datetime.now(timezone.utc).timestamp())
+
+
+def corr_collect():
+    """Closed groups, each handed over exactly once. Takes _lock only when
+    there is something to collect; the peek without it can at worst be one
+    tick late."""
+    now = datetime.now(timezone.utc).timestamp()
+    try:
+        due = _corr_due[0].due <= now
+    except IndexError:
+        due = False
+    if not due and not _corr_ready:
+        return []
+    with _lock:
+        out = list(_corr_ready)
+        _corr_ready.clear()
+        while _corr_due and _corr_due[0].due <= now:
+            g = _corr_due.popleft()
+            if g.closed_at is None:         # not already handed over
+                g.closed_at = now
+                del _corr_open[g.host]
+                out.append(g)
+    return out
+
+
+def is_duplicate(dedup_key, silence_seconds, corr_host=None, detail=None):
     """
     Check if dedup_key has been seen within the silence window.
     Returns True if duplicate (drop from pipeline), False if new (process).
@@ -229,11 +374,18 @@ def is_duplicate(dedup_key, silence_seconds):
     alerts that have no useful identifying fields) is processed via
     the same path under the synthetic key '_malformed_' — see
     ingest.py for the rationale.
+
+    corr_host: the alert's host when it may join a correlation group; None
+    keeps it out. The member it became comes back as `.corr`.
+
+    detail: what makes this alert different from others with the same key
+    (enrich._dedup_detail), or None. See _details above.
     """
     now = datetime.now(timezone.utc).timestamp()
 
     with _lock:
-        entry = _dedup_cache.get(dedup_key)
+        cache_key = dedup_key if detail is None else _detail_key(dedup_key, detail, silence_seconds, now)
+        entry = _dedup_cache.get(cache_key)
 
         if entry is not None:
             first_seen, _, count = entry
@@ -245,7 +397,7 @@ def is_duplicate(dedup_key, silence_seconds):
                 # In-window duplicate: bump the count IN MEMORY only, keep
                 # first_seen anchored, advance last_seen. No DB write here —
                 # the running count is flushed to the DB at window close.
-                _dedup_cache[dedup_key] = (first_seen, now, count + 1)
+                _dedup_cache[cache_key] = (first_seen, now, count + 1)
                 note_dedup_decision(was_dropped=True)
                 return _dup_no_close()
 
@@ -256,14 +408,15 @@ def is_duplicate(dedup_key, silence_seconds):
             close_key = dedup_key
             close_window_ts = first_seen
             close_count = count
-            _dedup_cache[dedup_key] = (now, now, 1)
+            _dedup_cache[cache_key] = (now, now, 1)
             note_dedup_decision(was_dropped=False)
-            return _pass_with_close(now, close_key, close_window_ts, close_count)
+            return _pass_with_close(now, close_key, close_window_ts, close_count,
+                                    _corr_join(corr_host, now) if corr_host else None)
 
         # Brand-new key — open the first window at count=1. Nothing to close.
-        _dedup_cache[dedup_key] = (now, now, 1)
+        _dedup_cache[cache_key] = (now, now, 1)
         note_dedup_decision(was_dropped=False)
-        return _pass_no_close(now)
+        return _pass_no_close(now, _corr_join(corr_host, now) if corr_host else None)
 
 
 def get_last_seen(dedup_key):
@@ -296,6 +449,7 @@ def clear_cache():
     """Clear the dedup cache. Useful for testing."""
     with _lock:
         _dedup_cache.clear()
+        _details.clear()
 
 
 def cache_size():
@@ -347,8 +501,10 @@ def prune_cache(max_age_seconds=3600):
         ]
         for k in keys_to_remove:
             first_seen, _last_seen, count = _dedup_cache.pop(k)
-            closed.append((k, first_seen, count))
+            closed.append((k.split(_SEP, 1)[0], first_seen, count))
         pruned = before - len(_dedup_cache)
+        for k in [k for k, live in _details.items() if all(t < cutoff for t in live.values())]:
+            del _details[k]
 
     if pruned:
         logger.debug(
@@ -380,10 +536,11 @@ def flush_all_windows():
     """
     with _lock:
         closed = [
-            (k, first_seen, count)
+            (k.split(_SEP, 1)[0], first_seen, count)
             for k, (first_seen, _last_seen, count) in _dedup_cache.items()
         ]
         _dedup_cache.clear()
+        _details.clear()
     if closed:
         logger.info(f"Dedup shutdown flush: {len(closed)} open window(s) drained")
     return closed

@@ -102,7 +102,18 @@ def compute_pool_size(config):
             logger.warning(f"HTTP pool sizing: burst capacity unavailable ({e}); "
                            f"sizing pools to max_workers={max_workers}")
             burst_room = 0
-    return max_workers + burst_room
+    corr = 0
+    if (config.get("jrsoc_correlation") or {}).get("enabled") is True:
+        try:
+            # Calls correlation can have in flight at once: its worker room,
+            # but never more than the endpoints it may use will take.
+            from correlation import worker_room
+            from llm_caller import endpoint_max_concurrent, get_correlation_endpoints, get_endpoints
+            corr = min(worker_room(config)[0], sum(
+                endpoint_max_concurrent(e) for e in get_correlation_endpoints(config) + get_endpoints(config)))
+        except Exception as e:
+            logger.warning(f"HTTP pool sizing: correlation workers unavailable ({e})")
+    return max_workers + burst_room + corr
 
 
 def configure(pool_size):

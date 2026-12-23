@@ -249,6 +249,11 @@ role          What this segment is for. Freeform but descriptive.
 Add all your network segments here including VPN ranges, transit links,
 and any segments you want the LLM to understand.
 
+Since 1.2.2 this list also decides what counts as local for Suricata
+alerts in deduplication. Private addresses always count as local. If you
+use public addresses inside your network, IPv6 included, list those
+ranges here, or each of those machines looks like a new external address.
+
 OVERLAPPING NETWORKS:
 If multiple network entries cover the same IP (e.g., a /16 supernet
 plus a /24 inside it), the first matching entry in the list wins. The

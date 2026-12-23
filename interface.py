@@ -1913,7 +1913,7 @@ HTML = """<!DOCTYPE html>
       <div class="field">
         <label>Global Max Workers <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(Processing)</span></label>
         <div class="hint">Concurrent pipeline workers across all stages — enrichment, database writes, LLM calls, and GELF shipping, not just the LLM. 1 = serial. Each worker carries one alert through the whole pipeline. You can run more workers than you have LLM endpoints/instances (extra workers raise burst capacity for the non-LLM stages and queue for an LLM slot when one is busy), but do not configure more concurrent LLM instances than workers — an LLM instance with no worker to feed it does nothing.</div>
-        <input type="number" id="max_workers" min="1" max="32" style="max-width:120px">
+        <input type="number" id="max_workers" min="1" max="32" style="max-width:120px" oninput="updateQosState()">
       </div>
       <div class="field" id="qos_queue_wait_wrap">
         <label>Queue-wait threshold (seconds)</label>
@@ -1999,6 +1999,87 @@ HTML = """<!DOCTYPE html>
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Correlation</div>
+    <div class="toggle-row">
+      <label class="toggle"><input type="checkbox" id="corr_enabled" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+      <label for="corr_enabled">Alert correlation <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(look at alerts on the same host together)</span></label>
+    </div>
+    <div class="field">
+      <div class="hint">When two or more alerts arrive on one host inside the window, one extra LLM call looks at them as a group. It creates its own record and never changes the verdict of the alerts in it.</div>
+      <div class="hint" style="color:var(--amber)">Correlation adds LLM calls and cost. Its prompts hold several alerts, so models with a small context window may have trouble with it.</div>
+    </div>
+    <div id="corr_body">
+      <div class="grid3">
+        <div class="field">
+          <label>Correlation window (seconds)</label>
+          <div class="hint">Runs from the first alert on a host. The next alert after it closes opens a new one.</div>
+          <input type="number" id="corr_window" min="1" max="3600" style="max-width:120px">
+        </div>
+        <div class="field">
+          <label>Max alerts in correlation window</label>
+          <div class="hint">2 or more. Past this, the rest go into another group. Use 2 on a card with little context to spare.</div>
+          <div style="display:flex;align-items:center;gap:20px">
+            <input type="number" id="corr_max_alerts" min="2" style="max-width:120px">
+            <div class="toggle-row" style="margin-bottom:0">
+              <label class="toggle"><input type="checkbox" id="corr_unlimited" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+              <label for="corr_unlimited">Unlimited</label>
+            </div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Minimum rule level</label>
+          <div class="hint">Alerts below this never join a group. 0 = every alert, including ones below the triage level. Raise it for fewer calls.</div>
+          <input type="number" id="corr_min_level" min="0" max="16" style="max-width:120px">
+        </div>
+      </div>
+      <div class="toggle-row">
+        <label class="toggle"><input type="checkbox" id="corr_strip"><span class="toggle-slider"></span></label>
+        <label for="corr_strip">Abridge alert JSON in correlation prompts <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(recommended; separate from the triage setting under Prompt Customization)</span></label>
+      </div>
+      <div class="card-subhead">// Workers</div>
+      <div class="field">
+        <label>Total worker ceiling</label>
+        <div class="hint">Max Workers, burst workers and correlation workers together. Correlation gets what the first two leave. 260 suits the standard Python build on a fast core; go higher only on the free-threaded build or a faster CPU.</div>
+        <input type="number" id="corr_total_workers" min="1" style="max-width:120px" oninput="updateCorrState()">
+        <div class="hint" id="corr_room" style="margin-top:6px;margin-bottom:0"></div>
+        <div class="qos-warn" id="corr_room_warn">No room for correlation: Max Workers and burst already reach the ceiling, so no correlation can run. Raise the ceiling or lower the other two.</div>
+      </div>
+    </div>
+    <div class="card-subhead">// Correlation LLM</div>
+    <div class="field">
+      <div class="hint" id="corr_llm_note" style="margin-bottom:0"></div>
+      <div class="qos-warn" id="corr_llm_warn">Triage has no enabled endpoint. The correlation LLM is never used for triage.</div>
+    </div>
+    <div id="corr-endpoint-container" oninput="updateQosState()" onchange="updateQosState()"></div>
+    <div id="corr_new_row" style="margin-top:4px;margin-bottom:16px">
+      <div class="btn-row" id="corr_new_btn" style="margin-top:0">
+        <button class="btn btn-dim" id="corr_new_label" onclick="pickCorrLlmType(true)">+ Add Correlation LLM</button>
+        <span id="corr_backup_help" style="display:none;font-size:13px;color:var(--text);align-self:center">Answers when the first one times out or fails. A cloud model suits this: it doesn't wait for your local server.</span>
+      </div>
+      <div id="corr_new_types" style="display:none">
+        <div style="font-size:12px;color:var(--text);margin-bottom:8px">Choose the type:</div>
+        <div class="btn-row" style="margin-top:0">
+          <button class="btn btn-dim" onclick="addCorrLlm('ollama')">Ollama</button>
+          <button class="btn btn-dim" onclick="addCorrLlm('gemini')">Gemini</button>
+          <button class="btn btn-dim" onclick="addCorrLlm('llamacpp')">llama.cpp</button>
+          <button class="btn btn-dim" onclick="addCorrLlm('openai')">OpenAI</button>
+          <button class="btn btn-dim" onclick="addCorrLlm('anthropic')">Anthropic</button>
+          <button class="btn btn-red" onclick="pickCorrLlmType(false)">Cancel</button>
+        </div>
+      </div>
+    </div>
+    <div class="toggle-row" id="corr_extra_row">
+      <label class="toggle"><input type="checkbox" id="corr_extra" onchange="updateQosState()"><span class="toggle-slider"></span></label>
+      <label for="corr_extra">Longer timeout for correlation calls <span style="color:var(--textdim);font-size:10px;font-weight:400;text-transform:none;letter-spacing:0">(only when there is no correlation LLM)</span></label>
+    </div>
+    <div class="field" id="corr_extra_wrap">
+      <label>Extra seconds</label>
+      <div class="hint">Added to the normal endpoint's timeout for correlation calls. A correlation LLM uses the timeout on its own card.</div>
+      <input type="number" id="corr_extra_s" min="1" max="600" style="max-width:120px">
     </div>
   </div>
 
@@ -2194,9 +2275,11 @@ HTML = """<!DOCTYPE html>
     </div>
   </div>
   <div id="rules-container"></div>
+  <div id="corr-rules-container"></div>
   <div class="btn-row">
     <button class="btn btn-green" onclick="saveRules()">Save Rules</button>
     <button class="btn btn-dim" onclick="addRule()">+ Add Rule</button>
+    <button class="btn btn-dim" onclick="addCorrRule()">+ Add Correlation Rule</button>
   </div>
 </div>
 
@@ -2833,6 +2916,7 @@ function populateConfigFields(config) {
 
   renderEndpoints(l.endpoints || []);
   populateQosFields(config.qos);
+  populateCorrFields(config.jrsoc_correlation);
   loadPathFields(config.paths || {}, config.logging || {});
 
   // Sources
@@ -3022,7 +3106,8 @@ function poolAverageTimeout() {
     priority: parseInt(document.getElementById(`ep_priority_${i}`)?.value || 1, 10),
     timeout:  parseInt(document.getElementById(`ep_timeout_${i}`)?.value || 60, 10),
     rrfb:     !!document.getElementById(`ep_rrfb_${i}`)?.checked,
-  })).filter(e => e.enabled && !isNaN(e.timeout));
+    corr:     isCorrLlm(i),
+  })).filter(e => e.enabled && !e.corr && !isNaN(e.timeout));
   if (!eps.length) return null;
   let pool;
   if (strat === 'fallback') {
@@ -3072,6 +3157,213 @@ function updateQosState() {
   g('qos_queue_wait_default').textContent = avg
     ? `Blank = ${avg} s, the average timeout of the endpoints taking normal traffic.`
     : 'Blank = the average timeout of the endpoints taking normal traffic.';
+  updateCorrState();
+}
+
+// ---------------------------------------------------------------------------
+// Correlation card. Same dependency rule as QoS: a setting is greyed out
+// (value kept) unless its parent is on.
+// ---------------------------------------------------------------------------
+const CORR_DEFAULTS = {
+  enabled: false,
+  window_seconds: 60,
+  max_alerts: 4,
+  max_alerts_unlimited: false,
+  min_rule_level: 0,
+  strip_redundant_fields: true,
+  max_total_workers: 260,
+  extra_timeout: false,
+  extra_timeout_s: 15,
+};
+
+// The correlation LLM is kept in the same saved list as the other endpoints
+// (so its key, test and thinking controls work the same way), marked
+// "correlation": true and drawn inside the Correlation card. There can be two:
+// the lower priority number is tried first, the other is its backup.
+function isCorrLlm(i) {
+  return (currentEndpoints[i] || {}).correlation === true;
+}
+
+// Redrawing the cards would lose edits not saved yet: read them back first.
+function captureEndpointCards() {
+  currentEndpoints = currentEndpoints.map((ep, i) => {
+    const now = readEndpointCard(i);
+    if (ep.api_key !== undefined) now.api_key = ep.api_key;
+    return now;
+  });
+}
+
+function corrLlmOrder(i) {
+  const n = x => x.ep.priority ?? 99;
+  return currentEndpoints.map((ep, k) => ({ ep, k })).filter(x => x.ep.correlation === true)
+    .sort((a, b) => n(a) - n(b)).findIndex(x => x.k === i);
+}
+
+function pickCorrLlmType(open) {
+  document.getElementById('corr_new_btn').style.display = open ? 'none' : '';
+  document.getElementById('corr_new_types').style.display = open ? 'block' : 'none';
+}
+
+function addCorrLlm(type) {
+  pickCorrLlmType(false);
+  captureEndpointCards();
+  addEndpoint(type, true);
+}
+
+function removeCorrLlm(i) {
+  const both = currentEndpoints.filter(ep => ep.correlation === true).length > 1;
+  if (!confirm(both ? 'Remove this correlation LLM? The other one will take all correlation calls.'
+                    : 'Remove the correlation LLM? Correlation will use the normal endpoints.')) return;
+  captureEndpointCards();
+  currentEndpoints.splice(i, 1);
+  renderEndpoints(currentEndpoints);
+}
+
+function endpointCardStates() {
+  const g = id => document.getElementById(id);
+  return currentEndpoints.map((_, i) => {
+    const type = g(`ep_type_${i}`)?.value || 'ollama';
+    return {
+      i, type, local: isLocalType(type),
+      name: g(`ep_name_${i}`)?.value || ('endpoint ' + (i + 1)),
+      url: g(`ep_url_${i}`)?.value || '',
+      enabled: !!g(`ep_enabled_${i}`)?.checked,
+      priority: parseInt(g(`ep_priority_${i}`)?.value || 1, 10),
+      conc: Math.max(1, parseInt(g(`ep_concurrent_${i}`)?.value, 10) || defaultMaxConcurrent(type)),
+      rrfb: !!g(`ep_rrfb_${i}`)?.checked,
+      corr: isCorrLlm(i),
+    };
+  });
+}
+
+// Most burst workers that can run: the same cases as burst.compute_capacity.
+function burstCapacity(maxWorkers) {
+  if (!document.getElementById('qos_burst_mode').checked) return 0;
+  const eps = endpointCardStates().filter(e => e.enabled && !e.corr).sort((a, b) => a.priority - b.priority);
+  const strat = document.getElementById('llm_strategy')?.value || 'fallback';
+  const allLocal = l => l.every(e => e.local), allCloud = l => l.every(e => !e.local);
+  const fb = l => l.length >= 2 ? l.slice(1) : (l.length === 1 && !l[0].local ? l : []);
+  let targets, pool;
+  if (strat === 'round_robin') {
+    targets = eps.length && allCloud(eps) ? eps : [];
+    pool = eps;
+  } else if (strat === 'round_robin_fallback') {
+    const rot = eps.filter(e => !e.rrfb), back = eps.filter(e => e.rrfb);
+    targets = !rot.length ? fb(back) : allCloud(rot) ? rot : allLocal(rot) ? back : [];
+    pool = rot.length ? rot : eps;
+  } else {
+    targets = fb(eps);
+    pool = eps.slice(0, 1);
+  }
+  const slots = targets.reduce((n, e) => n + e.conc, 0);
+  return targets.some(t => pool.includes(t)) ? Math.max(0, slots - maxWorkers) : slots;
+}
+
+// host:port of a local endpoint; two cards with the same one share a server.
+function serverKey(url) {
+  try {
+    const u = new URL(url.trim());
+    return u.hostname.toLowerCase() + ':' + (u.port || (u.protocol === 'https:' ? '443' : '80'));
+  } catch (e) { return null; }
+}
+
+function updateShareWarnings(states) {
+  states.forEach(e => {
+    const w = document.getElementById(`ep_sharewarn_${e.i}`);
+    if (!w) return;
+    const key = e.local && e.enabled ? serverKey(e.url) : null;
+    const other = key && states.find(o => o.i !== e.i && o.local && o.enabled
+                                          && serverKey(o.url) === key && o.conc !== e.conc);
+    w.textContent = other
+      ? `${other.name} uses the same server (${key}) with Max Concurrent ${other.conc}. Set both to the same number; the smaller one will be used for both.` : '';
+    w.style.display = other ? 'block' : 'none';
+  });
+}
+
+function updateCorrState() {
+  const g = id => document.getElementById(id);
+  if (!g('corr_enabled')) return;
+  const on = g('corr_enabled').checked;
+  const states = endpointCardStates();
+  const own = states.filter(e => e.enabled && e.corr).sort((a, b) => a.priority - b.priority);
+  const corrCards = states.filter(e => e.corr).length;
+  ['corr_window', 'corr_min_level', 'corr_strip', 'corr_total_workers', 'corr_unlimited']
+    .forEach(id => _qosLive(id, on));
+  _qosLive('corr_max_alerts', on && !g('corr_unlimited').checked);
+  _qosLive('corr_extra', on && !own.length);
+  _qosLive('corr_extra_s', on && !own.length && g('corr_extra').checked);
+  g('corr_body').classList.toggle('dep-off', !on);
+  g('corr_extra_row').classList.toggle('dep-off', !on || own.length > 0);
+  g('corr_extra_wrap').classList.toggle('dep-off', !on || own.length > 0 || !g('corr_extra').checked);
+
+  const mw = Math.max(1, parseInt(g('max_workers').value, 10) || 1);
+  const burst = burstCapacity(mw);
+  const ceil = parseInt(g('corr_total_workers').value, 10);
+  const room = isNaN(ceil) ? null : ceil - mw - burst;
+  g('corr_room').textContent = room === null ? '' :
+    `Max Workers ${mw} + burst ${burst} = ${mw + burst}. Left for correlation: ${Math.max(0, room)}.`;
+  g('corr_room_warn').style.display = (on && room !== null && room < 1) ? 'block' : 'none';
+
+  g('corr_llm_note').textContent = own.length
+    ? (own.length > 1
+        ? `Correlation calls go to ${own[0].name}. If it times out or fails, ${own[1].name} answers. If both fail, the normal endpoints are used. Triage, failover and burst never use them.`
+        : `Correlation calls go to ${own[0].name}. If that fails, the normal endpoints are used. Triage, failover and burst never use it.`)
+    : 'Correlation calls use the normal endpoints. Add a correlation LLM to give them their own.';
+  g('corr_new_row').style.display = corrCards > 1 ? 'none' : '';
+  g('corr_new_label').textContent = corrCards ? '+ Add a backup correlation LLM' : '+ Add Correlation LLM';
+  g('corr_backup_help').style.display = corrCards === 1 ? '' : 'none';
+  g('corr_llm_warn').style.display =
+    (own.length && !states.some(e => e.enabled && !e.corr)) ? 'block' : 'none';
+  updateShareWarnings(states);
+}
+
+function populateCorrFields(c) {
+  c = { ...CORR_DEFAULTS, ...(c && typeof c === 'object' ? c : {}) };
+  const g = id => document.getElementById(id);
+  g('corr_enabled').checked     = c.enabled === true;
+  g('corr_window').value        = c.window_seconds;
+  g('corr_max_alerts').value    = c.max_alerts;
+  g('corr_unlimited').checked   = c.max_alerts_unlimited === true;
+  g('corr_min_level').value     = c.min_rule_level;
+  g('corr_strip').checked       = c.strip_redundant_fields !== false;
+  g('corr_total_workers').value = c.max_total_workers;
+  g('corr_extra').checked       = c.extra_timeout === true;
+  g('corr_extra_s').value       = c.extra_timeout_s;
+  updateCorrState();
+}
+
+// Returns { corr } or { error }. As with QoS, greyed-out values are still
+// saved; a bad value is an error only when its setting is live.
+function readCorrFields() {
+  const g = id => document.getElementById(id);
+  const d = CORR_DEFAULTS;
+  const on = g('corr_enabled').checked;
+  let error = null;
+  const whole = (id, min, max, live, dflt, msg) => {
+    const raw = g(id).value.trim();
+    const v = Number(raw);
+    if (raw !== '' && Number.isInteger(v) && v >= min && v <= max) return v;
+    if (live && !error) error = msg;
+    return dflt;
+  };
+  const unl = g('corr_unlimited').checked, extra = g('corr_extra').checked;
+  const corr = {
+    enabled: on,
+    window_seconds: whole('corr_window', 1, 3600, on, d.window_seconds,
+      'Correlation window must be a whole number from 1 to 3600 seconds.'),
+    max_alerts: whole('corr_max_alerts', 2, 1000, on && !unl, d.max_alerts,
+      'Max alerts in correlation window must be 2 or more, or turn on Unlimited.'),
+    max_alerts_unlimited: unl,
+    min_rule_level: whole('corr_min_level', 0, 16, on, d.min_rule_level,
+      'Correlation minimum rule level must be a whole number from 0 to 16.'),
+    strip_redundant_fields: g('corr_strip').checked,
+    max_total_workers: whole('corr_total_workers', 1, 100000, on, d.max_total_workers,
+      'Total worker ceiling must be a whole number of 1 or more.'),
+    extra_timeout: extra,
+    extra_timeout_s: whole('corr_extra_s', 1, 600, on && extra && !g('corr_extra').disabled, d.extra_timeout_s,
+      'Extra seconds for correlation calls must be from 1 to 600.'),
+  };
+  return error ? { error } : { corr };
 }
 
 function populateQosFields(q) {
@@ -3164,7 +3456,8 @@ function readQosFields() {
   } };
 }
 
-function addEndpoint(type) {
+function addEndpoint(type, forCorrelation) {
+  if (!forCorrelation) captureEndpointCards();    // addCorrLlm has done it
   const defaults = {
     ollama:   { name: 'new-ollama', type: 'ollama', model: 'gemma4:26b', url: 'http://127.0.0.1:11434', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, keep_alive: -1, anonymize: false, max_concurrent: 1 },
     gemini:   { name: 'gemini-2.5-flash', type: 'gemini', model: 'gemini-2.5-flash', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 10 },
@@ -3172,12 +3465,23 @@ function addEndpoint(type) {
     openai:     { name: 'gpt-4o-mini', type: 'openai', model: 'gpt-4o-mini', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 10 },
     anthropic:  { name: 'claude-haiku', type: 'anthropic', model: 'claude-haiku-5-5', api_key: '', enabled: true, priority: currentEndpoints.length + 1, timeout_seconds: 60, anonymize: true, max_concurrent: 10 },
   };
-  currentEndpoints.push(defaults[type] || defaults.ollama);
+  const fresh = defaults[type] || defaults.ollama;
+  if (forCorrelation) {
+    const backup = currentEndpoints.some(ep => ep.correlation === true);
+    fresh.name = backup ? 'correlation-backup' : 'correlation-llm';
+    fresh.correlation = true;
+    fresh.thinking = 'adaptive';       // On: every model tested missed things with it off
+    if (backup) {
+      fresh.priority = 1 + Math.max(...currentEndpoints.map(ep => Number(ep.priority) || 0));
+    }
+  }
+  currentEndpoints.push(fresh);
   renderEndpoints(currentEndpoints);
 }
 
 function removeEndpoint(i) {
   if (!confirm('Remove this endpoint?')) return;
+  captureEndpointCards();
   currentEndpoints.splice(i, 1);
   renderEndpoints(currentEndpoints);
 }
@@ -3186,15 +3490,19 @@ function renderEndpoints(endpoints) {
   currentEndpoints = endpoints;
   const container = document.getElementById('endpoints-container');
   container.innerHTML = '';
+  const corrBox = document.getElementById('corr-endpoint-container');
+  corrBox.innerHTML = '';
   endpoints.forEach((ep, i) => {
     const type = ep.type || 'ollama';
     const badgeClass = 'ep-' + type.toLowerCase();
-    container.innerHTML += `
+    const isCorr = isCorrLlm(i);
+    (isCorr ? corrBox : container).innerHTML += `
     <div class="endpoint-card">
       <div class="ep-header">
         <span class="ep-type-badge ${escapeHtml(badgeClass)}">${escapeHtml(type.toUpperCase())}</span>
         <strong style="font-size:14px">${escapeHtml(ep.name || 'endpoint-' + i)}</strong>
-        <button class="btn btn-red" style="font-size:10px;padding:3px 10px;margin-left:auto;margin-right:12px" onclick="removeEndpoint(${i})">Remove</button>
+        ${isCorr && endpoints.filter(e => e.correlation === true).length > 1 ? `<span style="font-size:13px;color:var(--text)">${corrLlmOrder(i) ? 'Backup' : 'Tried first'}</span>` : ''}
+        <button class="btn btn-red" style="font-size:10px;padding:3px 10px;margin-left:auto;margin-right:12px" onclick="${isCorr ? 'removeCorrLlm' : 'removeEndpoint'}(${i})">Remove</button>
         <label class="toggle">
           <input type="checkbox" id="ep_enabled_${i}" ${ep.enabled !== false ? 'checked' : ''}>
           <span class="toggle-slider"></span>
@@ -3229,7 +3537,7 @@ function renderEndpoints(endpoints) {
         </div>
       </div>
       <div class="grid3">
-        <div class="field">
+        <div class="field" ${isCorr ? 'style="display:none"' : ''}>
           <label>Priority</label>
           <input type="number" id="ep_priority_${i}" value="${escapeHtml(ep.priority ?? i+1)}" min="1" max="10">
         </div>
@@ -3242,6 +3550,7 @@ function renderEndpoints(endpoints) {
           <div class="hint" style="font-size:10px">Most calls to this endpoint at once. Local: match llama.cpp -np / Ollama parallel (1). Cloud: provider rate limit.</div>
           <input type="number" id="ep_concurrent_${i}" value="${escapeHtml(ep.max_concurrent ?? defaultMaxConcurrent(type))}" min="1" oninput="updateConcWarn(${i})">
           <div class="qos-warn" id="ep_concwarn_${i}">Local servers usually run one call at a time. Above 1, extra calls queue inside the server and can hit the timeout. Match llama.cpp -np / Ollama parallel.</div>
+          <div class="qos-warn" id="ep_sharewarn_${i}"></div>
         </div>
       </div>
       <div class="toggle-row">
@@ -3249,7 +3558,7 @@ function renderEndpoints(endpoints) {
         <span class="toggle-slider"></span></label>
         <label>Anonymize prompts sent to cloud endpoint</label>
       </div>
-      <div class="toggle-row" id="ep_rrfb_row_${i}">
+      <div class="toggle-row" id="ep_rrfb_row_${i}" ${isCorr ? 'style="display:none"' : ''}>
         <label class="toggle"><input type="checkbox" id="ep_rrfb_${i}" ${ep.rr_fallback ? 'checked' : ''}>
         <span class="toggle-slider"></span></label>
         <label for="ep_rrfb_${i}">Round-robin fallback <span style="color:var(--textdim);font-size:10px">(only with the Round Robin with Fallback strategy: kept out of the rotation, used when it fails)</span></label>
@@ -3538,6 +3847,26 @@ function popupFeatures(w, h) {
   return 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top;
 }
 
+// After a save, position i in the saved file is card i. Without this a new card
+// had no slot until the page was reloaded, and once a card was removed the next
+// save gave the cards after it each other's keys. lists: the cards as they were
+// when Save was pressed, and the copies that were sent.
+function cardsWereSaved(lists) {
+  const old = config._secrets || {}, now = {};
+  Object.keys(old).forEach(k => { if (k.indexOf('llm.endpoints[') !== 0) now[k] = old[k]; });
+  lists[0].forEach((ep, i) => {
+    const had = ep._key_slot === undefined ? undefined : old['llm.endpoints[' + ep._key_slot + ']'];
+    if (had !== undefined) now['llm.endpoints[' + i + ']'] = had;
+  });
+  config._secrets = now;
+  lists.forEach(l => l.forEach((ep, i) => { ep._key_slot = i; }));
+  currentEndpoints.forEach((ep, i) => {
+    const inp = document.getElementById(`ep_url_${i}`);
+    if (inp && inp.readOnly) inp.placeholder = epKeyStatus(ep);
+  });
+  refreshConvertButtons();
+}
+
 function openCredentialEntry(field, epIndex) {
   let name = '';
   if (epIndex !== undefined) {
@@ -3820,7 +4149,13 @@ async function saveConfig() {
     showStatus('[ERR] ' + _qosRead.error, 'err', activeConfigStatusId());
     return;
   }
+  const _corrRead = readCorrFields();
+  if (_corrRead.error) {
+    showStatus('[ERR] ' + _corrRead.error, 'err', activeConfigStatusId());
+    return;
+  }
   const epCount = currentEndpoints.length;
+  const cards = currentEndpoints;
   const endpoints = [];
   for (let i = 0; i < epCount; i++) {
     // v1.2: block Save only when New model is unticked and the thinking
@@ -3873,6 +4208,7 @@ async function saveConfig() {
     endpoints
   };
   config.qos = { ...(config.qos || {}), ..._qosRead.qos };
+  config.jrsoc_correlation = { ...(config.jrsoc_correlation || {}), ..._corrRead.corr };
   // Severity ordering was dropped from 1.2 (Kevin, 2026-12-11): remove the
   // key a pre-release build of this card may have written.
   delete config.qos.severity_ordering;
@@ -4077,6 +4413,7 @@ async function saveConfig() {
   const res = await authFetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(config) });
   const data = await res.json();
   if (data.ok && data.config_version) config._config_version = data.config_version;
+  if (data.ok) cardsWereSaved([cards, endpoints]);
   showStatus(data.ok ? '[OK] Saved' : '[ERR] ' + data.error, data.ok ? 'ok' : 'err', activeConfigStatusId());
 }
 
@@ -4966,6 +5303,124 @@ async function loadRules() {
   const res = await authFetch('/api/rules');
   rules = await res.json();
   renderRules();
+  const cr = await authFetch('/api/correlation-rules');
+  corrRules = await cr.json();
+  renderCorrRules();
+}
+
+// ---------------------------------------------------------------------------
+// Correlation rules: keep rule combinations out of correlation. Kept apart
+// from the normal rule cards, so adding one never redraws those.
+// ---------------------------------------------------------------------------
+let corrRules = [];
+
+function captureCorrRules() {
+  corrRules.forEach((r, i) => {
+    const ids = document.getElementById(`cr_ids_${i}`);
+    if (!ids) return;
+    r._text = ids.value;
+    r.comment = document.getElementById(`cr_comment_${i}`).value;
+    r.hosts = (r.hosts || []).map((h, n) => document.getElementById(`cr_host_${i}_${n}`)?.value ?? h);
+  });
+}
+
+function renderCorrRules() {
+  const box = document.getElementById('corr-rules-container');
+  const known = (hosts.hosts || []).map(h => h.name).filter(Boolean).sort();
+  box.innerHTML = '';
+  corrRules.forEach((r, i) => {
+    const text = r._text ?? (r.rule_ids || []).join('\\n');
+    const list = r.hosts || [];
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `
+      <div class="card-title" style="display:flex;justify-content:space-between;align-items:center">
+        <span>Correlation Rule ${i + 1}</span>
+        <button class="btn btn-red" style="font-size:10px;padding:3px 10px" onclick="removeCorrRule(${i})">Remove</button>
+      </div>
+      <div class="field"><div class="hint" style="margin-bottom:0">Takes these alerts out of a correlation group. The rest of the group goes on, and the correlation call is skipped only when one alert or none is left. The alerts still get their own triage and records.</div></div>
+      <div class="grid2">
+        <div class="field">
+          <label>Rule IDs</label>
+          <textarea id="cr_ids_${i}" rows="4" placeholder="60106, 60137" style="width:100%;font-family:var(--mono-read);font-size:13px;line-height:1.5;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:10px;resize:vertical">${escapeHtml(text)}</textarea>
+          <div style="margin-top:6px;color:var(--text);font-size:13px;line-height:1.5">
+            <div>Separate rule IDs with commas, spaces or new lines.</div>
+            <div style="margin-top:4px"><b>One ID:</b> that rule never takes part in correlation.</div>
+            <div style="margin-top:4px"><b>Two or more:</b> they come out when at least two different ones are in the group.</div>
+            <div style="margin-top:4px"><b>One Suricata signature:</b> 86601, a colon, then the signature ID, e.g. 86601:2027766</div>
+          </div>
+        </div>
+        <div class="field">
+          <label>Hosts</label>
+          <div>${list.map((h, n) => `
+            <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px">
+              <select id="cr_host_${i}_${n}" onchange="corrHostNote(${i})" style="flex:0 0 240px;font-family:var(--mono);font-size:12px;background:var(--bg3);color:var(--text);border:1px solid var(--border);border-radius:3px;padding:6px 10px">
+                <option value="">-- select host --</option>
+                ${[...new Set(h && !known.includes(h) ? [h, ...known] : known)].map(k => `<option value="${escapeHtml(k)}" ${k === h ? 'selected' : ''}>${escapeHtml(k)}</option>`).join('')}
+              </select>
+              <button class="btn btn-red" style="font-size:10px;padding:3px 10px" onclick="removeCorrHost(${i}, ${n})">Remove</button>
+            </div>`).join('')}</div>
+          <button class="btn btn-dim" style="font-size:10px;padding:4px 12px" onclick="addCorrHost(${i})">+ Add Host</button>
+          <div class="hint" id="cr_hostnote_${i}" style="margin-top:8px"></div>
+        </div>
+      </div>
+      <div class="field">
+        <label>Comment / Description</label>
+        <input type="text" id="cr_comment_${i}" value="${escapeHtml(r.comment || '')}">
+      </div>`;
+    box.appendChild(card);
+    corrHostNote(i);
+  });
+}
+
+function corrHostNote(i) {
+  const picked = (corrRules[i].hosts || []).map((_, n) => document.getElementById(`cr_host_${i}_${n}`)?.value).filter(Boolean);
+  const el = document.getElementById(`cr_hostnote_${i}`);
+  el.textContent = picked.length ? 'Applies only to: ' + [...new Set(picked)].join(', ') + '.' : 'No host picked: this applies to EVERY host.';
+  el.style.color = picked.length ? '' : 'var(--amber)';
+}
+
+function addCorrRule() {
+  captureCorrRules();
+  corrRules.push({ rule_ids: [], hosts: [], comment: '' });
+  renderCorrRules();
+  document.getElementById(`cr_ids_${corrRules.length - 1}`).focus();
+}
+
+function removeCorrRule(i) {
+  if (!confirm('Remove this correlation rule?')) return;
+  captureCorrRules();
+  corrRules.splice(i, 1);
+  renderCorrRules();
+}
+
+function addCorrHost(i) {
+  captureCorrRules();
+  corrRules[i].hosts = [...(corrRules[i].hosts || []), ''];
+  renderCorrRules();
+}
+
+function removeCorrHost(i, n) {
+  captureCorrRules();
+  corrRules[i].hosts.splice(n, 1);
+  renderCorrRules();
+}
+
+// Returns { list } or { error }.
+function readCorrRules() {
+  captureCorrRules();
+  const list = [];
+  for (let i = 0; i < corrRules.length; i++) {
+    const r = corrRules[i];
+    const ids = [...new Set((r._text || '').split(/[,;\\s]+/).filter(Boolean))];
+    if (!ids.length) return { error: `Correlation Rule ${i + 1}: enter at least one rule ID, or remove it.` };
+    const bad = ids.find(x => !/^[0-9]+(:[0-9]+)?$/.test(x));
+    if (bad) return { error: `Correlation Rule ${i + 1}: "${bad}" is not a rule ID.` };
+    if (r.hosts.some(h => !h)) return { error: `Correlation Rule ${i + 1}: pick a host in every host row, or remove the row.` };
+    const { _text, ...rest } = r;
+    list.push({ ...rest, rule_ids: ids, hosts: [...new Set(r.hosts)], comment: r.comment || '' });
+  }
+  return { list };
 }
 
 function conditionHtml(cond, ri, ci, section) {
@@ -5033,8 +5488,8 @@ function renderRules() {
       </div>
       <div class="grid3">
         <div class="field"><label>Rule ID</label><input type="text" id="r_id_${i}" value="${escapeHtml(r.rule_id||'')}"><div class="hint" style="color:var(--text);font-style:normal;margin-top:6px">Wazuh rule ID. For one Suricata signature: 86601, a colon, then the signature ID (e.g. 86601:2027766).</div></div>
-        <div class="field"><label>Dedup Silence (sec)</label><input type="number" id="r_dedup_${i}" value="${escapeHtml(r.dedup_silence_seconds||3600)}"></div>
-        <div class="field"><label>Max Escalations/Hour</label><input type="number" id="r_max_${i}" value="${escapeHtml(r.max_escalations_per_hour||'')}"></div>
+        <div class="field"><label>Dedup Silence (sec)</label><input type="number" id="r_dedup_${i}" min="0" placeholder="global setting" value="${escapeHtml(r.dedup_silence_seconds??'')}"></div>
+        <div class="field"><label>Max Escalations/Hour</label><input type="number" id="r_max_${i}" min="0" placeholder="no limit" value="${escapeHtml(r.max_escalations_per_hour??'')}"></div>
       </div>
       <div class="grid2">
         <div class="field">
@@ -5094,7 +5549,7 @@ function renderRules() {
 
 function addRule() {
   rules = rules || [];
-  rules.push({ rule_id: '', dedup_silence_seconds: 3600, max_escalations_per_hour: 2, rate_limit_scope: 'host', never_escalate: false, condition_logic: 'AND', escalate_if: [], force_escalate_if: [], comment: '', note: '', host_notes: {} });
+  rules.push({ rule_id: '', rate_limit_scope: 'host', never_escalate: false, condition_logic: 'AND', escalate_if: [], force_escalate_if: [], comment: '', note: '', host_notes: {} });
   renderRules();
 }
 
@@ -5172,6 +5627,8 @@ function collectHostNotes(ruleIdx) {
 }
 
 async function saveRules() {
+  const cr = readCorrRules();
+  if (cr.error) { showStatus('[ERR] ' + cr.error, 'err', 'status-bar'); return; }
   const count = rules.length;
   const newRules = [];
   for (let i = 0; i < count; i++) {
@@ -5197,7 +5654,7 @@ async function saveRules() {
     if (force_esc.length) rule.force_escalate_if = force_esc;
     newRules.push(rule);
   }
-  const res = await authFetch('/api/rules', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(newRules) });
+  const res = await authFetch('/api/rules', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ rules: newRules, correlation_rules: cr.list }) });
   const data = await res.json();
   showStatus(data.ok ? '[OK] Saved' : '[ERR] ' + data.error, data.ok ? 'ok' : 'err', 'status-bar');
 }
@@ -6818,6 +7275,14 @@ def _default_config_template():
                 {"wait_multiplier": 3, "workers": 10, "unlimited": True}
             ]
         },
+        # Alert correlation. Off by default; 1.2.1 and older ignore this section.
+        "jrsoc_correlation": {
+            "enabled": False, "window_seconds": 60,
+            "max_alerts": 4, "max_alerts_unlimited": False,
+            "min_rule_level": 0, "strip_redundant_fields": True,
+            "max_total_workers": 260,
+            "extra_timeout": False, "extra_timeout_s": 15
+        },
         "email": {
             "enabled": False, "smtp_host": "smtp.gmail.com", "smtp_port": 587,
             "use_tls": True, "smtp_security": "starttls", "username": "", "password": "",
@@ -7118,10 +7583,30 @@ def api_rules():
             return err
         if isinstance(payload, list):
             payload = {"rules": payload}
+        if not isinstance(payload, dict) or not isinstance(payload.get("rules"), list):
+            return jsonify({"ok": False, "error": "Rules must be a list."})
+        # A page loaded before correlation rules existed sends only rules:
+        # keep the saved correlation rules instead of dropping them.
+        saved = load_json(paths["rules"], {})
+        if "correlation_rules" not in payload:
+            if isinstance(saved, dict) and saved.get("correlation_rules"):
+                payload["correlation_rules"] = saved["correlation_rules"]
+        elif not isinstance(payload["correlation_rules"], list):
+            return jsonify({"ok": False, "error": "Correlation rules must be a list."})
+        elif not payload["correlation_rules"]:
+            del payload["correlation_rules"]
         save_json(paths["rules"], payload)
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
+
+
+@app.route("/api/correlation-rules")
+@require_auth
+def api_correlation_rules():
+    data = load_json(get_paths(CONFIG_PATH)["rules"], {})
+    found = data.get("correlation_rules") if isinstance(data, dict) else None
+    return jsonify(found if isinstance(found, list) else [])
 
 
 @app.route("/api/anon", methods=["GET", "POST"])
